@@ -162,6 +162,26 @@ unsafe extern "C-unwind" fn load_bundled(L: *mut lua_State) -> c_int {
 
 static mut LUA_STATE: *mut lua_State = core::ptr::null_mut();
 
+unsafe fn push_traceback_handler(l: *mut lua_State) -> c_int {
+	unsafe {
+		lua_getglobal(l, c"debug".as_ptr());
+		lua_getfield(l, -1, c"traceback".as_ptr());
+		lua_remove(l, -2);
+		lua_gettop(l)
+	}
+}
+
+unsafe fn print_lua_error(l: *mut lua_State) {
+	unsafe {
+		let err = lua_tostring(l, -1);
+		if err.is_null() {
+			eprintln!("(error object is not a string)");
+		} else {
+			eprintln!("{}", core::ffi::CStr::from_ptr(err).to_string_lossy());
+		}
+	}
+}
+
 unsafe fn get_or_init_lua() -> *mut lua_State {
 	unsafe {
 		if !LUA_STATE.is_null() {
@@ -179,6 +199,7 @@ unsafe fn get_or_init_lua() -> *mut lua_State {
 			(c"string", luaopen_string),
 			(c"math", luaopen_math),
 			(c"utf8", luaopen_utf8),
+			(c"debug", luaopen_debug),
 		] {
 			luaL_requiref(l, name.as_ptr(), func, 1);
 			lua_pop(l, 1);
@@ -190,13 +211,14 @@ unsafe fn get_or_init_lua() -> *mut lua_State {
 		register_Bot(l);
 		register_bundled_modules(l);
 
+		let errfunc = push_traceback_handler(l);
 		lua_getglobal(l, c"require".as_ptr());
 		lua_pushstring(l, c"main".as_ptr());
-		if lua_pcall(l, 1, 0, 0) != LUA_OK {
-			let err = lua_tostring(l, -1);
-			eprintln!("{}", core::ffi::CStr::from_ptr(err).to_string_lossy());
+		if lua_pcall(l, 1, 0, errfunc) != LUA_OK {
+			print_lua_error(l);
 			lua_pop(l, 1);
 		}
+		lua_remove(l, errfunc);
 
 		LUA_STATE = l;
 		l
@@ -226,22 +248,31 @@ impl Guest for Bot {
 
 				let mut nres: c_int = 0;
 				let status = lua_resume(RUN_THREAD, l, 0, &mut nres);
-				if nres > 0 {
-					lua_pop(RUN_THREAD, nres);
-				}
 
 				if status == LUA_YIELD {
+					if nres > 0 {
+						lua_pop(RUN_THREAD, nres);
+					}
 					lua_gc(l, LUA_GCSTEP, 2);
 					return;
 				} else if status == LUA_OK {
+					if nres > 0 {
+						lua_pop(RUN_THREAD, nres);
+					}
 					RUN_THREAD = core::ptr::null_mut();
 					lua_pushnil(l);
 					lua_setglobal(l, c"__magnetar_run_co".as_ptr());
 					lua_gc(l, LUA_GCSTEP, 2);
 					return;
 				} else {
-					let err = lua_tostring(RUN_THREAD, -1);
-					eprintln!("{}", core::ffi::CStr::from_ptr(err).to_string_lossy());
+					let msg = lua_tostring(RUN_THREAD, -1);
+					if msg.is_null() {
+						print_lua_error(RUN_THREAD);
+					} else {
+						luaL_traceback(l, RUN_THREAD, msg, 0);
+						print_lua_error(l);
+						lua_pop(l, 1);
+					}
 					RUN_THREAD = core::ptr::null_mut();
 					lua_pushnil(l);
 					lua_setglobal(l, c"__magnetar_run_co".as_ptr());
@@ -251,16 +282,17 @@ impl Guest for Bot {
 			}
 
 			// 2. Per-frame `tick()` callback
+			let errfunc = push_traceback_handler(l);
 			lua_getglobal(l, c"tick".as_ptr());
 			if lua_isfunction(l, -1) != 0 {
-				if lua_pcall(l, 0, 0, 0) != LUA_OK {
-					let err = lua_tostring(l, -1);
-					eprintln!("{}", core::ffi::CStr::from_ptr(err).to_string_lossy());
+				if lua_pcall(l, 0, 0, errfunc) != LUA_OK {
+					print_lua_error(l);
 					lua_pop(l, 1);
 				}
 			} else {
 				lua_pop(l, 1);
 			}
+			lua_remove(l, errfunc);
 
 			lua_gc(l, LUA_GCSTEP, 2);
 		}
