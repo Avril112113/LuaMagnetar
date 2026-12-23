@@ -138,28 +138,28 @@ unsafe extern "C-unwind" fn load_bundled(L: *mut lua_State) -> c_int {
 	}
 }
 
-unsafe extern "C-unwind" fn lua_print(L: *mut lua_State) -> c_int {
-	unsafe {
-		let n = lua_gettop(L);
-		if !io::debug_enabled() {
-			return 0;
-		}
-		let mut line = String::new();
-		for i in 1..=n {
-			let mut len = 0usize;
-			let ptr = luaL_tolstring(L, i, &mut len);
-			if i > 1 {
-				line.push('\t');
-			}
-			if !ptr.is_null() {
-				line.push_str(&String::from_utf8_lossy(core::slice::from_raw_parts(ptr as *const u8, len)));
-			}
-			lua_pop(L, 1);
-		}
-		io::debug_text_relative(0.0, 3.5, &line, 60, 0xFFFFFF);
-		0
-	}
-}
+// unsafe extern "C-unwind" fn lua_print(L: *mut lua_State) -> c_int {
+// 	unsafe {
+// 		let n = lua_gettop(L);
+// 		if !io::debug_enabled() {
+// 			return 0;
+// 		}
+// 		let mut line = String::new();
+// 		for i in 1..=n {
+// 			let mut len = 0usize;
+// 			let ptr = luaL_tolstring(L, i, &mut len);
+// 			if i > 1 {
+// 				line.push('\t');
+// 			}
+// 			if !ptr.is_null() {
+// 				line.push_str(&String::from_utf8_lossy(core::slice::from_raw_parts(ptr as *const u8, len)));
+// 			}
+// 			lua_pop(L, 1);
+// 		}
+// 		println!("{}", line);
+// 		0
+// 	}
+// }
 
 static mut LUA_STATE: *mut lua_State = core::ptr::null_mut();
 
@@ -185,8 +185,8 @@ unsafe fn get_or_init_lua() -> *mut lua_State {
 			lua_pop(l, 1);
 		}
 
-		lua_pushcfunction(l, lua_print);
-		lua_setglobal(l, c"print".as_ptr());
+		// lua_pushcfunction(l, lua_print);
+		// lua_setglobal(l, c"print".as_ptr());
 
 		register_Bot(l);
 		register_bundled_modules(l);
@@ -195,10 +195,7 @@ unsafe fn get_or_init_lua() -> *mut lua_State {
 		lua_pushstring(l, c"main".as_ptr());
 		if lua_pcall(l, 1, 0, 0) != LUA_OK {
 			let err = lua_tostring(l, -1);
-			if !err.is_null() && io::debug_enabled() {
-				let msg = core::ffi::CStr::from_ptr(err).to_string_lossy();
-				io::debug_text_relative(0.0, 4.5, &msg, 120, 0xFF4040);
-			}
+			eprintln!("{}", core::ffi::CStr::from_ptr(err).to_string_lossy());
 			lua_pop(l, 1);
 		}
 
@@ -245,10 +242,7 @@ impl Guest for Bot {
 					return;
 				} else {
 					let err = lua_tostring(RUN_THREAD, -1);
-					if !err.is_null() && io::debug_enabled() {
-						let msg = core::ffi::CStr::from_ptr(err).to_string_lossy();
-						io::debug_text_relative(0.0, 4.5, &msg, 120, 0xFF4040);
-					}
+					eprintln!("{}", core::ffi::CStr::from_ptr(err).to_string_lossy());
 					RUN_THREAD = core::ptr::null_mut();
 					lua_pushnil(l);
 					lua_setglobal(l, c"__magnetar_run_co".as_ptr());
@@ -262,10 +256,7 @@ impl Guest for Bot {
 			if lua_isfunction(l, -1) != 0 {
 				if lua_pcall(l, 0, 0, 0) != LUA_OK {
 					let err = lua_tostring(l, -1);
-					if !err.is_null() && io::debug_enabled() {
-						let msg = core::ffi::CStr::from_ptr(err).to_string_lossy();
-						io::debug_text_relative(0.0, 4.5, &msg, 120, 0xFF4040);
-					}
+					eprintln!("{}", core::ffi::CStr::from_ptr(err).to_string_lossy());
 					lua_pop(l, 1);
 				}
 			} else {
