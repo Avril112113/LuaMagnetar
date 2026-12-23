@@ -11,7 +11,6 @@ wit_bindgen::generate!({
 	world: "bot",
 });
 
-use magnetar::bot::io;
 
 include!(concat!(env!("OUT_DIR"), "/wit_lua_bridge.rs"));
 
