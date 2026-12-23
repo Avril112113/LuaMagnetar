@@ -1,0 +1,17 @@
+[package]
+name = "luamagnetar"
+version = "1.0.0"
+edition = "2024"
+
+[dependencies]
+luamagnetar-shared = { path = "../shared" }
+clap = { version = "4.6.10", features = ["derive"] }
+tokio = { version = "1.55.0", features = ["rt", "macros"] }
+wasmtime = { version = "52.0.1", default-features = false, features = ["async", "component-model", "component-model-async", "cranelift", "gc", "gc-drc", "runtime", "std"] }
+wasmtime-wasi = { version = "52.0.1", default-features = false, features = ["p3"] }
+notify = { version = "9.0.1" }
+
+[profile.release]
+lto = "off"
+codegen-units = 16
+strip = true

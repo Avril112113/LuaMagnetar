@@ -1,0 +1,465 @@
+use clap::{Parser, Subcommand};
+use luamagnetar_shared::{BUNDLE_CAPACITY, BUNDLE_MAGIC};
+use notify::{Event, RecursiveMode, Watcher};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
+use wasmtime::component::{Component, Linker, bindgen};
+use wasmtime::{Config, Engine, Store};
+use wasmtime_wasi::{ResourceTable, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
+
+const TEMPLATE_WASM: &[u8] =
+    include_bytes!("../../runtime/target/wasm32-wasip3/release/luamagnetar_runtime.wasm");
+const COMPILER_WASM: &[u8] =
+    include_bytes!("../../compiler/target/wasm32-wasip3/release/luamagnetar_compiler.wasm");
+const MAGNETAR_IO_LUA: &str = include_str!("../../runtime/target/magnetar_io.lua");
+
+bindgen!({
+    path: "../compiler/wit/compiler.wit",
+    world: "compiler",
+    exports: { default: async },
+});
+
+const STARTER_MAIN_LUA: &str = r#"print("Magnetar Lua bot initialized!")
+
+-- Option A: Per-frame callback (called once every tick)
+function tick()
+	local m = Bot.get_motion()
+	Bot.scan_radar(0.0, math.rad(30))
+	Bot.set_thrust(0, 25.0)
+
+	if Bot.debug_enabled() then
+		Bot.debug_text_relative(0.0, 2.5, string.format("hdg: %.2f", m.heading), 1, 0x71D6C8)
+	end
+end
+
+-- Option B: Imperative coroutine loop (uncomment `run` and remove `tick` above)
+-- Supports both `coroutine.yield()` and `Bot.sleep()` to advance one tick.
+--[[
+function run()
+	while true do
+		local m = Bot.get_motion()
+		Bot.scan_radar(0.0, math.rad(30))
+		Bot.set_thrust(0, 25.0)
+
+		if Bot.debug_enabled() then
+			Bot.debug_text_relative(0.0, 2.5, string.format("hdg: %.2f", m.heading), 1, 0x71D6C8)
+		end
+
+		coroutine.yield() -- or Bot.sleep()
+	end
+end
+]]
+"#;
+
+const VSCODE_SETTINGS_JSON: &str = "{\n\t\"files.eol\": \"\\n\",\n\t\"Lua.runtime.version\": \"Lua 5.4\",\n\t\"Lua.workspace.library\": [\"${workspaceFolder}/library\"],\n\t\"Lua.diagnostics.globals\": [\"tick\", \"run\"],\n\t\"Lua.workspace.checkThirdParty\": false\n}\n";
+
+#[derive(Parser)]
+#[command(
+    name = "luamagnetar",
+    version,
+    about = "Lua 5.5 compiler and bundler for Magnetar bots"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Create or updates a Lua Magnetar project
+    Init {
+        #[arg(default_value = ".")]
+        dir: PathBuf,
+    },
+    /// Compile Lua files to bytecode and bundle into a Magnetar .wasm bot
+    #[command(alias = "build")]
+    Pack {
+        #[arg(default_value = ".")]
+        lua_dir: PathBuf,
+        #[arg(default_value = "bot.wasm")]
+        out_wasm: PathBuf,
+        #[arg(long)]
+        strip: bool,
+    },
+    /// Watch Lua files and rebuild automatically on changes
+    Watch {
+        /// Directory containing main.lua and modules
+        #[arg(default_value = ".")]
+        lua_dir: PathBuf,
+        /// Output .wasm path
+        #[arg(default_value = "bot.wasm")]
+        out_wasm: PathBuf,
+        /// Strip debug line numbers and local names from Lua bytecode
+        #[arg(long)]
+        strip: bool,
+        /// Optional command to run after each successful build (e.g. -- magnetar view combat --bot bot.wasm)
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        cmd: Vec<String>,
+    },
+    /// Inspect bundled Lua modules and capacity inside a built .wasm bot
+    Info {
+        #[arg(default_value = "bot.wasm")]
+        wasm_file: PathBuf,
+    },
+    /// Write LuaLS type definitions for magnetar:bot/io
+    Types {
+        #[arg(default_value = "library/magnetar_io.lua")]
+        out_lua: PathBuf,
+    },
+}
+
+struct CompilerHost {
+    wasi: WasiCtx,
+    table: ResourceTable,
+}
+
+impl WasiView for CompilerHost {
+    fn ctx(&mut self) -> WasiCtxView<'_> {
+        WasiCtxView {
+            ctx: &mut self.wasi,
+            table: &mut self.table,
+        }
+    }
+}
+
+struct BytecodeCompiler {
+    rt: tokio::runtime::Runtime,
+    store: Store<CompilerHost>,
+    bindings: Compiler,
+}
+
+impl BytecodeCompiler {
+    fn new() -> Result<Self, String> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| e.to_string())?;
+        let mut config = Config::new();
+        config
+            .wasm_component_model(true)
+            .wasm_component_model_async(true)
+            .wasm_exceptions(true);
+
+        let engine = Engine::new(&config).map_err(|e| e.to_string())?;
+        let component =
+            Component::from_binary(&engine, COMPILER_WASM).map_err(|e| format!("{e:?}"))?;
+        let mut linker = Linker::new(&engine);
+        wasmtime_wasi::p3::add_to_linker(&mut linker).map_err(|e| e.to_string())?;
+
+        let host = CompilerHost {
+            wasi: WasiCtxBuilder::new().build(),
+            table: ResourceTable::new(),
+        };
+        let mut store = Store::new(&engine, host);
+        let bindings = rt
+            .block_on(Compiler::instantiate_async(&mut store, &component, &linker))
+            .map_err(|e| format!("{e:?}"))?;
+        Ok(Self {
+            rt,
+            store,
+            bindings,
+        })
+    }
+
+    fn compile(&mut self, source: &str, chunk_name: &str, strip: bool) -> Result<Vec<u8>, String> {
+        self.rt
+            .block_on(
+                self.bindings
+                    .call_compile(&mut self.store, source, chunk_name, strip),
+            )
+            .map_err(|e| format!("Wasm trap compiling {chunk_name}: {e}"))?
+    }
+}
+fn format_usage(used: usize) -> String {
+    format!(
+        "{used} / {BUNDLE_CAPACITY} bytes ({:.1}%)",
+        (used as f64 / BUNDLE_CAPACITY as f64) * 100.0
+    )
+}
+
+fn main() -> ExitCode {
+    let res = match Cli::parse().command {
+        Commands::Init { dir } => {
+            init_project(&dir).map(|()| println!("Initialized bot in {}", dir.display()))
+        }
+        Commands::Pack {
+            lua_dir,
+            out_wasm,
+            strip,
+        } => BytecodeCompiler::new()
+            .and_then(|mut c| pack_bot(&mut c, &lua_dir, &out_wasm, strip))
+            .map(|used| println!("Built {} [{}]", out_wasm.display(), format_usage(used))),
+        Commands::Watch {
+            lua_dir,
+            out_wasm,
+            strip,
+            cmd,
+        } => watch_bot(&lua_dir, &out_wasm, strip, &cmd),
+        Commands::Info { wasm_file } => print_info(&wasm_file),
+        Commands::Types { out_lua } => {
+            if let Some(p) = out_lua.parent().filter(|p| !p.as_os_str().is_empty()) {
+                let _ = fs::create_dir_all(p);
+            }
+            fs::write(&out_lua, MAGNETAR_IO_LUA)
+                .map(|()| println!("Wrote types to {}", out_lua.display()))
+                .map_err(|e| e.to_string())
+        }
+    };
+    if let Err(e) = res {
+        eprintln!("Error: {e}");
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}
+
+fn init_project(dir: &Path) -> Result<(), String> {
+    fs::create_dir_all(dir.join("library")).map_err(|e| e.to_string())?;
+    fs::create_dir_all(dir.join(".vscode")).map_err(|e| e.to_string())?;
+    if !dir.join("main.lua").exists() {
+        fs::write(dir.join("main.lua"), STARTER_MAIN_LUA).map_err(|e| e.to_string())?;
+    }
+    fs::write(dir.join("library/magnetar_io.lua"), MAGNETAR_IO_LUA).map_err(|e| e.to_string())?;
+    if !dir.join(".vscode/settings.json").exists() {
+        fs::write(dir.join(".vscode/settings.json"), VSCODE_SETTINGS_JSON)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn read_u32_le(buf: &[u8], pos: &mut usize) -> Result<usize, String> {
+    let bytes: [u8; 4] = buf
+        .get(*pos..*pos + 4)
+        .ok_or("Corrupt bundle data")?
+        .try_into()
+        .unwrap();
+    *pos += 4;
+    Ok(u32::from_le_bytes(bytes) as usize)
+}
+
+fn print_info(wasm_file: &Path) -> Result<(), String> {
+    let wasm = fs::read(wasm_file).map_err(|e| e.to_string())?;
+    let offset = wasm
+        .windows(BUNDLE_MAGIC.len())
+        .position(|w| w == BUNDLE_MAGIC)
+        .ok_or("Not a LuaMagnetar .wasm")?;
+    let mut hdr_pos = offset + 16;
+    let payload_len = read_u32_le(&wasm, &mut hdr_pos)?;
+    let payload = wasm
+        .get(hdr_pos..hdr_pos + payload_len)
+        .ok_or("Truncated bundle")?;
+
+    println!("File:     {} ({} bytes)", wasm_file.display(), wasm.len());
+    println!("Bundle:   {}", format_usage(payload_len));
+    if payload_len == 0 {
+        println!("Modules:  0 (unpacked template)");
+        return Ok(());
+    }
+
+    let mut pos = 0;
+    let raw_count = read_u32_le(payload, &mut pos)?;
+    let is_stripped = (raw_count & 0x8000_0000) != 0;
+    let count = raw_count & 0x7FFF_FFFF;
+
+    println!(
+        "Debug:    {}",
+        if is_stripped {
+            "stripped (release)"
+        } else {
+            "included (line numbers)"
+        }
+    );
+    println!("Modules:  {count}");
+    for _ in 0..count {
+        let nlen = read_u32_le(payload, &mut pos)?;
+        let name = std::str::from_utf8(payload.get(pos..pos + nlen).ok_or("Bad name")?)
+            .map_err(|_| "Bad UTF-8")?;
+        pos += nlen;
+        let clen = read_u32_le(payload, &mut pos)?;
+        let raw = payload.get(pos..pos + clen).ok_or("Bad chunk")?;
+        let chunk =
+            std::str::from_utf8(raw.strip_suffix(&[0]).unwrap_or(raw)).map_err(|_| "Bad UTF-8")?;
+        pos += clen;
+        let dlen = read_u32_le(payload, &mut pos)?;
+        pos += dlen;
+        println!("  {:<20} {:<26} {} bytes", name, format!("({chunk})"), dlen);
+    }
+    Ok(())
+}
+
+fn restart_child(child: &mut Option<std::process::Child>, cmd: &[String]) {
+    if let Some(mut prev) = child.take() {
+        let _ = prev.kill();
+        let _ = prev.wait();
+    }
+    let Some((prog, args)) = cmd.split_first() else {
+        return;
+    };
+    match std::process::Command::new(prog).args(args).spawn() {
+        Ok(proc) => *child = Some(proc),
+        Err(e) => eprintln!("[watch] Failed to run `{prog}`: {e}"),
+    }
+}
+
+fn is_relevant_lua_event(root: &Path, event: &Event) -> bool {
+    if event.kind.is_access() {
+        return false;
+    }
+    event.paths.iter().any(|p| {
+        let in_ignored = p
+            .strip_prefix(root)
+            .unwrap_or(p)
+            .components()
+            .any(|c| matches!(c.as_os_str().to_str(), Some("library" | ".vscode")));
+        !in_ignored && p.extension().is_some_and(|e| e == "lua")
+    })
+}
+
+fn watch_bot(lua_dir: &Path, out_wasm: &Path, strip: bool, cmd: &[String]) -> Result<(), String> {
+    if !lua_dir.is_dir() {
+        return Err(format!("Directory not found: {}", lua_dir.display()));
+    }
+
+    let mut compiler = BytecodeCompiler::new()?;
+    let mut child: Option<std::process::Child> = None;
+
+    match pack_bot(&mut compiler, lua_dir, out_wasm, strip) {
+        Ok(used) => {
+            println!(
+                "[watch] Built {} [{}] — watching {} (Ctrl+C to stop)...",
+                out_wasm.display(),
+                format_usage(used),
+                lua_dir.display()
+            );
+            restart_child(&mut child, cmd);
+        }
+        Err(e) => eprintln!("[watch] Build failed: {e}"),
+    }
+
+    let (tx, rx) = mpsc::channel();
+    let mut watcher = notify::recommended_watcher(move |res| {
+        if let Ok(event) = res {
+            let _ = tx.send(event);
+        }
+    })
+    .map_err(|e| format!("Failed to initialize file watcher: {e}"))?;
+
+    watcher
+        .watch(lua_dir, RecursiveMode::Recursive)
+        .map_err(|e| format!("Failed to watch {}: {e}", lua_dir.display()))?;
+
+    loop {
+        let Ok(event) = rx.recv() else { break };
+        if !is_relevant_lua_event(lua_dir, &event) {
+            continue;
+        }
+
+        // Debounce rapid multi-event editor saves (e.g. write temp + atomic rename)
+        thread::sleep(Duration::from_millis(150));
+        while rx.try_recv().is_ok() {}
+
+        match pack_bot(&mut compiler, lua_dir, out_wasm, strip) {
+            Ok(used) => {
+                println!(
+                    "[watch] Rebuilt {} [{}]",
+                    out_wasm.display(),
+                    format_usage(used)
+                );
+                restart_child(&mut child, cmd);
+            }
+            Err(e) => eprintln!("[watch] Build error: {e}"),
+        }
+    }
+
+    Ok(())
+}
+
+fn pack_bot(
+    compiler: &mut BytecodeCompiler,
+    lua_dir: &Path,
+    out_wasm: &Path,
+    strip: bool,
+) -> Result<usize, String> {
+    if !lua_dir.is_dir() {
+        return Err(format!("Directory not found: {}", lua_dir.display()));
+    }
+    let mut files = Vec::new();
+    collect_lua_files(compiler, lua_dir, lua_dir, strip, &mut files)?;
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    if !files.iter().any(|(name, _, _)| name == "main") {
+        return Err(format!(
+            "Missing entrypoint: {}/main.lua",
+            lua_dir.display()
+        ));
+    }
+
+    let mut payload = Vec::new();
+    let header_count = (files.len() as u32) | if strip { 0x8000_0000 } else { 0 };
+    payload.extend_from_slice(&header_count.to_le_bytes());
+    for (mod_name, chunk_name, bytecode) in &files {
+        payload.extend_from_slice(&(mod_name.len() as u32).to_le_bytes());
+        payload.extend_from_slice(mod_name.as_bytes());
+        let mut c_chunk = chunk_name.as_bytes().to_vec();
+        c_chunk.push(0);
+        payload.extend_from_slice(&(c_chunk.len() as u32).to_le_bytes());
+        payload.extend_from_slice(&c_chunk);
+        payload.extend_from_slice(&(bytecode.len() as u32).to_le_bytes());
+        payload.extend_from_slice(bytecode);
+    }
+    if payload.len() > BUNDLE_CAPACITY {
+        return Err(format!(
+            "Bundle ({} bytes) exceeds {} byte capacity",
+            payload.len(),
+            BUNDLE_CAPACITY
+        ));
+    }
+
+    let mut wasm = TEMPLATE_WASM.to_vec();
+    let offset = wasm
+        .windows(BUNDLE_MAGIC.len())
+        .position(|w| w == BUNDLE_MAGIC)
+        .ok_or("Missing bundle slot")?;
+    wasm[offset + 16..offset + 20].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+    wasm[offset + 20..offset + 20 + payload.len()].copy_from_slice(&payload);
+
+    if let Some(p) = out_wasm.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let _ = fs::create_dir_all(p);
+    }
+    fs::write(out_wasm, wasm).map_err(|e| e.to_string())?;
+    Ok(payload.len())
+}
+
+fn collect_lua_files(
+    compiler: &mut BytecodeCompiler,
+    root: &Path,
+    dir: &Path,
+    strip: bool,
+    out: &mut Vec<(String, String, Vec<u8>)>,
+) -> Result<(), String> {
+    for entry in fs::read_dir(dir).map_err(|e| e.to_string())?.flatten() {
+        let path = entry.path();
+        if path.is_dir()
+            && !path
+                .file_name()
+                .is_some_and(|n| n == "library" || n == ".vscode")
+        {
+            collect_lua_files(compiler, root, &path, strip, out)?;
+        } else if path.extension().is_some_and(|e| e == "lua") {
+            let rel = path
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            let base = rel.strip_suffix(".lua").unwrap().replace('/', ".");
+            let mod_name = base.strip_suffix(".init").unwrap_or(&base).to_string();
+            let chunk_name = format!("@{rel}");
+            let src = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let bytecode = compiler.compile(&src, &chunk_name, strip)?;
+            out.push((mod_name, chunk_name, bytecode));
+        }
+    }
+    Ok(())
+}

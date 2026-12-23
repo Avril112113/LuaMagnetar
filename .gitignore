@@ -1,0 +1,10 @@
+/target
+/replays
+**/target
+/dist
+
+/luamagnetar
+/luamagnetar.exe
+
+/lua_test_bot
+/bot.wasm

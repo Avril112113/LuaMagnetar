@@ -1,0 +1,8 @@
+{
+	"rust-analyzer.linkedProjects": [
+		"crates/runtime/Cargo.toml",
+		"crates/compiler/Cargo.toml",
+		"crates/cli/Cargo.toml",
+		"crates/shared/Cargo.toml"
+	]
+}
