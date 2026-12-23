@@ -55,7 +55,15 @@ end
 ]]
 "#;
 
-const VSCODE_SETTINGS_JSON: &str = "{\n\t\"files.eol\": \"\\n\",\n\t\"Lua.runtime.version\": \"Lua 5.5\",\n\t\"Lua.workspace.library\": [\"${workspaceFolder}/library\"],\n\t\"Lua.diagnostics.globals\": [\"tick\", \"run\"],\n\t\"Lua.workspace.checkThirdParty\": false\n}\n";
+const VSCODE_SETTINGS_JSON: &str = r#"{
+	"files.eol": "\n",
+	"Lua.runtime.version": "Lua 5.5",
+	"Lua.workspace.library": ["${workspaceFolder}/library"],
+	"Lua.diagnostics.globals": ["tick", "run"],
+	"Lua.workspace.checkThirdParty": false,
+	"Lua.runtime.pathStrict": true
+}
+"#;
 
 #[derive(Parser)]
 #[command(
