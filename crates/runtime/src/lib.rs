@@ -51,8 +51,8 @@ unsafe fn register_bundled_modules(l: *mut lua_State) {
 
 	unsafe {
 		lua_getglobal(l, c"package".as_ptr());
-		lua_getfield(l, -1, c"preload".as_ptr());
 
+		lua_getfield(l, -1, c"preload".as_ptr());
 		for _ in 0..count {
 			let Some(nlen) = read_u32(buf, &mut pos) else { break };
 			let Some(name_bytes) = buf.get(pos..pos + nlen) else { break };
@@ -71,8 +71,22 @@ unsafe fn register_bundled_modules(l: *mut lua_State) {
 			lua_pushcfunction(l, load_bundled);
 			lua_setfield(l, -2, cname.as_ptr() as *const c_char);
 		}
+		lua_pop(l, 1);
 
-		lua_pop(l, 2);
+		lua_pushstring(l, c"".as_ptr());
+		lua_setfield(l, -2, c"path".as_ptr());
+
+		lua_pushstring(l, c"".as_ptr());
+		lua_setfield(l, -2, c"cpath".as_ptr());
+
+		lua_getfield(l, -1, c"searchers".as_ptr());
+		for i in 2..luaL_len(l, -1) {
+			lua_pushnil(l);
+			lua_seti(l, -2, i);
+		}
+		lua_pop(l, 1);
+
+		lua_pop(l, 1);
 	}
 }
 
