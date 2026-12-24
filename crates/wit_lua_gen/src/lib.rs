@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 use heck::{ToShoutySnakeCase, ToSnakeCase, ToUpperCamelCase};
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::Path;
 use wit_parser::{
@@ -183,10 +184,15 @@ impl<'a> Generator<'a> {
         .unwrap();
         for function in info.iface.functions.values() {
             let name = function.name.to_snake_case();
+            let field_keys = self.function_field_keys(function)?;
+            for key in &field_keys {
+                writeln!(out, "        lua_pushstring(L, c\"{key}\".as_ptr());").unwrap();
+            }
             writeln!(
                 out,
-                "        lua_pushcclosure(L, l_{}_{name}, 0);",
-                info.global_name
+                "        lua_pushcclosure(L, l_{}_{name}, {});",
+                info.global_name,
+                field_keys.len()
             )
             .unwrap();
             writeln!(out, "        lua_setfield(L, -2, c\"{name}\".as_ptr());").unwrap();
@@ -255,7 +261,13 @@ impl<'a> Generator<'a> {
         match function.result {
             Some(result) => {
                 writeln!(out, "        let r = {call};").unwrap();
-                self.emit_push_value(out, "r", result, 8, info)?;
+                let field_keys = self.function_field_keys(function)?;
+                let key_indices: HashMap<String, usize> = field_keys
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, key)| (key, index + 1))
+                    .collect();
+                self.emit_push_value(out, "r", result, 8, info, &key_indices)?;
                 writeln!(out, "        1").unwrap();
             }
             None => {
@@ -287,6 +299,33 @@ impl<'a> Generator<'a> {
             .is_some()
     }
 
+    fn collect_record_field_keys(&self, ty: Type, keys: &mut Vec<String>) {
+        match ty {
+            Type::Id(id) => match &self.resolve.types[id].kind {
+                TypeDefKind::Type(inner) => self.collect_record_field_keys(*inner, keys),
+                TypeDefKind::Record(record) => {
+                    for field in &record.fields {
+                        let field_name = field.name.to_snake_case();
+                        if !keys.contains(&field_name) {
+                            keys.push(field_name);
+                        }
+                        self.collect_record_field_keys(field.ty, keys);
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    fn function_field_keys(&self, function: &Function) -> Result<Vec<String>, String> {
+        let mut keys = Vec::new();
+        if let Some(result) = function.result {
+            self.collect_record_field_keys(result, &mut keys);
+        }
+        Ok(keys)
+    }
+
     fn emit_rust_function_flat(
         &self,
         out: &mut String,
@@ -314,7 +353,8 @@ impl<'a> Generator<'a> {
             .result
             .ok_or_else(|| format!("flat binding requires a return type for `{name}`"))?;
         writeln!(out, "        let r = {call};").unwrap();
-        let count = self.emit_push_flat_value(out, "r", result, 8, info)?;
+        let field_keys = HashMap::new();
+        let count = self.emit_push_flat_value(out, "r", result, 8, info, &field_keys)?;
         writeln!(out, "        {count}").unwrap();
 
         writeln!(out, "    }}").unwrap();
@@ -329,31 +369,38 @@ impl<'a> Generator<'a> {
         ty: Type,
         indent: usize,
         info: &InterfaceInfo<'_>,
+        field_keys: &HashMap<String, usize>,
     ) -> Result<usize, String> {
         match ty {
             Type::Id(id) => {
                 let typedef = &self.resolve.types[id];
                 match &typedef.kind {
                     TypeDefKind::Type(inner) => {
-                        self.emit_push_flat_value(out, expr, *inner, indent, info)
+                        self.emit_push_flat_value(out, expr, *inner, indent, info, field_keys)
                     }
                     TypeDefKind::Record(record) => {
                         let mut count = 0;
                         for field in &record.fields {
                             let field_expr = format!("{expr}.{}", field.name.to_snake_case());
-                            count +=
-                                self.emit_push_flat_value(out, &field_expr, field.ty, indent, info)?;
+                            count += self.emit_push_flat_value(
+                                out,
+                                &field_expr,
+                                field.ty,
+                                indent,
+                                info,
+                                field_keys,
+                            )?;
                         }
                         Ok(count)
                     }
                     _ => {
-                        self.emit_push_value(out, expr, ty, indent, info)?;
+                        self.emit_push_value(out, expr, ty, indent, info, field_keys)?;
                         Ok(1)
                     }
                 }
             }
             _ => {
-                self.emit_push_value(out, expr, ty, indent, info)?;
+                self.emit_push_value(out, expr, ty, indent, info, field_keys)?;
                 Ok(1)
             }
         }
@@ -473,6 +520,7 @@ impl<'a> Generator<'a> {
         ty: Type,
         indent: usize,
         info: &InterfaceInfo<'_>,
+        field_keys: &HashMap<String, usize>,
     ) -> Result<(), String> {
         let pad = " ".repeat(indent);
         match ty {
@@ -503,7 +551,7 @@ impl<'a> Generator<'a> {
                 let typedef = &self.resolve.types[id];
                 match &typedef.kind {
                     TypeDefKind::Type(inner) => {
-                        self.emit_push_value(out, expr, *inner, indent, info)?;
+                        self.emit_push_value(out, expr, *inner, indent, info, field_keys)?;
                     }
                     TypeDefKind::Enum(_) => {
                         writeln!(out, "{pad}lua_pushinteger(L, {expr} as i64);").unwrap();
@@ -514,14 +562,25 @@ impl<'a> Generator<'a> {
                         let field_indent = indent + 4;
                         let field_pad = " ".repeat(field_indent);
                         for field in &record.fields {
-                            let field_expr = format!("{expr}.{}", field.name.to_snake_case());
-                            self.emit_push_value(out, &field_expr, field.ty, field_indent, info)?;
                             let field_name = field.name.to_snake_case();
+                            let key_index = field_keys.get(&field_name).ok_or_else(|| {
+                                format!("missing cached field key for `{field_name}`")
+                            })?;
                             writeln!(
                                 out,
-                                "{field_pad}lua_setfield(L, -2, c\"{field_name}\".as_ptr());"
+                                "{field_pad}lua_pushvalue(L, lua_upvalueindex({key_index}));"
                             )
                             .unwrap();
+                            let field_expr = format!("{expr}.{field_name}");
+                            self.emit_push_value(
+                                out,
+                                &field_expr,
+                                field.ty,
+                                field_indent,
+                                info,
+                                field_keys,
+                            )?;
+                            writeln!(out, "{field_pad}lua_rawset(L, -3);").unwrap();
                         }
                     }
                     other => {
@@ -839,7 +898,33 @@ mod tests {
         assert!(
             generated
                 .rust_bridge
+                .contains("lua_pushvalue(L, lua_upvalueindex(1));")
+        );
+        assert!(generated.rust_bridge.contains("lua_rawset(L, -3);"));
+        assert!(
+            !generated
+                .rust_bridge
                 .contains("lua_setfield(L, -2, c\"x\".as_ptr())")
+        );
+        assert!(
+            generated
+                .rust_bridge
+                .contains("lua_pushstring(L, c\"x\".as_ptr());")
+        );
+        assert!(
+            generated
+                .rust_bridge
+                .contains("lua_pushstring(L, c\"y\".as_ptr());")
+        );
+        assert!(
+            generated
+                .rust_bridge
+                .contains("lua_pushcclosure(L, l_Bot_get_position, 2);")
+        );
+        assert!(
+            generated
+                .rust_bridge
+                .contains("lua_pushcclosure(L, l_Bot_set_thrust, 0);")
         );
         assert!(
             generated
@@ -979,6 +1064,65 @@ mod tests {
         assert!(flat_body.contains("let a1 = lua_toboolean(L, 1) != 0;"));
         assert!(flat_body.contains("let r = crate::example::bot::io::get_wrapper(a1);"));
         assert!(flat_body.contains("        11\n"));
+        assert!(!flat_body.contains("lua_upvalueindex"));
+        assert!(!flat_body.contains("lua_setfield"));
+
+        let wrapper_start = bridge.find("fn l_Bot_get_wrapper(").unwrap();
+        let wrapper_end = bridge.find("fn l_Bot_get_wrapper_flat(").unwrap();
+        let wrapper_body = &bridge[wrapper_start..wrapper_end];
+        assert!(!wrapper_body.contains("lua_setfield"));
+        assert_eq!(wrapper_body.matches("lua_rawset(L, -3);").count(), 16);
+        assert_eq!(
+            wrapper_body
+                .matches("lua_pushvalue(L, lua_upvalueindex(1));")
+                .count(),
+            1
+        );
+        assert_eq!(
+            wrapper_body
+                .matches("lua_pushvalue(L, lua_upvalueindex(3));")
+                .count(),
+            3
+        );
+        assert_eq!(
+            wrapper_body
+                .matches("lua_pushvalue(L, lua_upvalueindex(4));")
+                .count(),
+            3
+        );
+        assert!(wrapper_body.contains("lua_pushvalue(L, lua_upvalueindex(12));"));
+
+        let register_start = bridge.find("pub unsafe fn register_Bot").unwrap();
+        let register = &bridge[register_start..];
+        let expected_keys = [
+            "inner", "origin", "x", "y", "label", "category", "active", "count", "span", "start",
+            "end", "note",
+        ];
+        let mut key_cursor = 0;
+        for key in expected_keys {
+            let needle = format!("lua_pushstring(L, c\"{key}\".as_ptr());");
+            let found = register[key_cursor..]
+                .find(&needle)
+                .unwrap_or_else(|| panic!("missing cached field key push: {key}"));
+            key_cursor += found + needle.len();
+        }
+        assert_eq!(register.matches("lua_pushstring(L, c\"x\".as_ptr());").count(), 1);
+        let wrapper_closure = register
+            .find("lua_pushcclosure(L, l_Bot_get_wrapper, 12);")
+            .unwrap();
+        assert!(wrapper_closure > key_cursor);
+        assert!(
+            register
+                .contains("lua_pushcclosure(L, l_Bot_get_wrapper_flat, 0);")
+        );
+        assert!(
+            register
+                .contains("lua_pushcclosure(L, l_Bot_get_kind, 0);")
+        );
+        assert!(
+            register
+                .contains("lua_pushcclosure(L, l_Bot_set_only, 0);")
+        );
 
         let ordered_pushes = [
             "lua_pushnumber(L, r.inner.origin.x as f64);",
