@@ -4,7 +4,8 @@ use std::io;
 use std::path::PathBuf;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    println!("cargo:rustc-link-arg=-zstack-size=65536");
+    // 256 KiB stack still fits within Magnetar's default 4 MiB craft memory limit.
+    println!("cargo:rustc-link-arg=-zstack-size=262144");
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?);
     let root_dir = manifest_dir
