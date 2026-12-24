@@ -147,6 +147,9 @@ impl<'a> Generator<'a> {
     ) -> Result<(), String> {
         for function in info.iface.functions.values() {
             self.emit_rust_function(out, info, function)?;
+            if self.is_record_return(function) {
+                self.emit_rust_function_flat(out, info, function)?;
+            }
         }
 
         let enums: Vec<(&str, &wit_parser::Enum)> = info
@@ -158,6 +161,12 @@ impl<'a> Generator<'a> {
                 _ => None,
             })
             .collect();
+        let flat_count = info
+            .iface
+            .functions
+            .values()
+            .filter(|function| self.is_record_return(function))
+            .count();
 
         writeln!(
             out,
@@ -169,7 +178,7 @@ impl<'a> Generator<'a> {
         writeln!(
             out,
             "        lua_createtable(L, 0, {});",
-            info.iface.functions.len() + enums.len()
+            info.iface.functions.len() + flat_count + enums.len()
         )
         .unwrap();
         for function in info.iface.functions.values() {
@@ -181,6 +190,19 @@ impl<'a> Generator<'a> {
             )
             .unwrap();
             writeln!(out, "        lua_setfield(L, -2, c\"{name}\".as_ptr());").unwrap();
+            if self.is_record_return(function) {
+                writeln!(
+                    out,
+                    "        lua_pushcclosure(L, l_{}_{name}_flat, 0);",
+                    info.global_name
+                )
+                .unwrap();
+                writeln!(
+                    out,
+                    "        lua_setfield(L, -2, c\"{name}_flat\".as_ptr());"
+                )
+                .unwrap();
+            }
         }
         for (name, enum_) in enums {
             let type_name = name.to_upper_camel_case();
@@ -245,6 +267,96 @@ impl<'a> Generator<'a> {
         writeln!(out, "    }}").unwrap();
         writeln!(out, "}}\n").unwrap();
         Ok(())
+    }
+
+    fn resolve_record(&self, ty: Type) -> Option<&wit_parser::Record> {
+        match ty {
+            Type::Id(id) => match &self.resolve.types[id].kind {
+                TypeDefKind::Type(inner) => self.resolve_record(*inner),
+                TypeDefKind::Record(record) => Some(record),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn is_record_return(&self, function: &Function) -> bool {
+        function
+            .result
+            .and_then(|result| self.resolve_record(result))
+            .is_some()
+    }
+
+    fn emit_rust_function_flat(
+        &self,
+        out: &mut String,
+        info: &InterfaceInfo<'_>,
+        function: &Function,
+    ) -> Result<(), String> {
+        let name = function.name.to_snake_case();
+        writeln!(
+            out,
+            "unsafe extern \"C-unwind\" fn l_{}_{name}_flat(L: *mut lua_State) -> c_int {{",
+            info.global_name
+        )
+        .unwrap();
+        writeln!(out, "    unsafe {{").unwrap();
+
+        let mut args = Vec::new();
+        for (index, param) in function.params.iter().enumerate() {
+            let arg = format!("a{}", index + 1);
+            self.emit_param_conversion(out, &arg, index + 1, param.ty, info)?;
+            args.push(arg);
+        }
+
+        let call = format!("{}::{name}({})", info.rust_module, args.join(", "));
+        let result = function
+            .result
+            .ok_or_else(|| format!("flat binding requires a return type for `{name}`"))?;
+        writeln!(out, "        let r = {call};").unwrap();
+        let count = self.emit_push_flat_value(out, "r", result, 8, info)?;
+        writeln!(out, "        {count}").unwrap();
+
+        writeln!(out, "    }}").unwrap();
+        writeln!(out, "}}\n").unwrap();
+        Ok(())
+    }
+
+    fn emit_push_flat_value(
+        &self,
+        out: &mut String,
+        expr: &str,
+        ty: Type,
+        indent: usize,
+        info: &InterfaceInfo<'_>,
+    ) -> Result<usize, String> {
+        match ty {
+            Type::Id(id) => {
+                let typedef = &self.resolve.types[id];
+                match &typedef.kind {
+                    TypeDefKind::Type(inner) => {
+                        self.emit_push_flat_value(out, expr, *inner, indent, info)
+                    }
+                    TypeDefKind::Record(record) => {
+                        let mut count = 0;
+                        for field in &record.fields {
+                            let field_expr = format!("{expr}.{}", field.name.to_snake_case());
+                            count +=
+                                self.emit_push_flat_value(out, &field_expr, field.ty, indent, info)?;
+                        }
+                        Ok(count)
+                    }
+                    _ => {
+                        self.emit_push_value(out, expr, ty, indent, info)?;
+                        Ok(1)
+                    }
+                }
+            }
+            _ => {
+                self.emit_push_value(out, expr, ty, indent, info)?;
+                Ok(1)
+            }
+        }
     }
 
     fn emit_param_conversion(
@@ -430,6 +542,46 @@ impl<'a> Generator<'a> {
         Ok(())
     }
 
+    fn collect_record_leaf_paths(
+        &self,
+        ty: Type,
+        prefix: &str,
+        out: &mut Vec<(String, String)>,
+    ) -> Result<(), String> {
+        match ty {
+            Type::Id(id) => {
+                let typedef = &self.resolve.types[id];
+                match &typedef.kind {
+                    TypeDefKind::Type(inner) => {
+                        self.collect_record_leaf_paths(*inner, prefix, out)
+                    }
+                    TypeDefKind::Record(record) => {
+                        for field in &record.fields {
+                            let field_name = field.name.to_snake_case();
+                            let path = if prefix.is_empty() {
+                                field_name
+                            } else {
+                                format!("{prefix}.{field_name}")
+                            };
+                            self.collect_record_leaf_paths(field.ty, &path, out)?;
+                        }
+                        Ok(())
+                    }
+                    _ => {
+                        let lua_ty = self.lua_type(ty)?;
+                        out.push((prefix.to_string(), lua_ty));
+                        Ok(())
+                    }
+                }
+            }
+            _ => {
+                let lua_ty = self.lua_type(ty)?;
+                out.push((prefix.to_string(), lua_ty));
+                Ok(())
+            }
+        }
+    }
+
     fn emit_lua_types(&self, interfaces: &[InterfaceInfo<'_>]) -> Result<String, String> {
         let mut out =
             String::from("---@meta\n-- Auto-generated by luamagnetar-wit-lua. Do not edit.\n\n");
@@ -504,6 +656,39 @@ impl<'a> Generator<'a> {
                     params.join(", ")
                 )
                 .unwrap();
+
+                if self.is_record_return(function) {
+                    let result = function.result.unwrap();
+                    let mut leaves = Vec::new();
+                    self.collect_record_leaf_paths(result, "", &mut leaves)?;
+                    let paths: Vec<&str> =
+                        leaves.iter().map(|(path, _)| path.as_str()).collect();
+                    let order_note = if paths.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({})", paths.join(", "))
+                    };
+                    emit_docs(&mut out, &function.docs, "");
+                    writeln!(
+                        out,
+                        "--- Flattened variant of `{name}`: returns record leaves in depth-first field order{order_note}."
+                    )
+                    .unwrap();
+                    for (param_name, param) in params.iter().zip(&function.params) {
+                        let lua_ty = self.lua_type(param.ty)?;
+                        writeln!(out, "---@param {param_name} {lua_ty}").unwrap();
+                    }
+                    for (_, lua_ty) in &leaves {
+                        writeln!(out, "---@return {lua_ty}").unwrap();
+                    }
+                    writeln!(
+                        out,
+                        "function {}.{name}_flat({}) end\n",
+                        info.global_name,
+                        params.join(", ")
+                    )
+                    .unwrap();
+                }
             }
         }
 
@@ -656,6 +841,31 @@ mod tests {
                 .rust_bridge
                 .contains("lua_setfield(L, -2, c\"x\".as_ptr())")
         );
+        assert!(
+            generated
+                .rust_bridge
+                .contains("fn l_Bot_get_position_flat")
+        );
+        assert!(
+            generated
+                .rust_bridge
+                .contains("lua_pushcclosure(L, l_Bot_get_position_flat, 0);")
+        );
+        assert!(
+            generated
+                .rust_bridge
+                .contains("lua_setfield(L, -2, c\"get_position_flat\".as_ptr());")
+        );
+        assert!(
+            !generated
+                .rust_bridge
+                .contains("fn l_Bot_set_thrust_flat")
+        );
+        assert!(
+            !generated
+                .rust_bridge
+                .contains("fn l_Bot_get_type_flat")
+        );
         assert!(generated.rust_bridge.contains("pub unsafe fn register_Bot"));
         assert!(!generated.rust_bridge.contains("unused"));
 
@@ -671,7 +881,155 @@ mod tests {
                 .lua_types
                 .contains("--- Returns the craft position.")
         );
+        assert!(
+            generated
+                .lua_types
+                .contains("function Bot.get_position_flat() end")
+        );
+        assert!(generated.lua_types.contains("depth-first field order"));
         assert!(!generated.lua_types.contains("unused"));
+
+        let flat_start = generated
+            .lua_types
+            .find("--- Flattened variant of `get_position`")
+            .unwrap();
+        let flat_end = generated.lua_types[flat_start..]
+            .find("function Bot.get_position_flat() end")
+            .unwrap()
+            + flat_start;
+        let flat_docs = &generated.lua_types[flat_start..flat_end];
+        let returns: Vec<&str> = flat_docs
+            .lines()
+            .filter_map(|line| line.strip_prefix("---@return "))
+            .collect();
+        assert_eq!(returns, vec!["number", "number"]);
+    }
+
+    #[test]
+    fn generates_flat_bindings_for_nested_records_and_aliases() {
+        let mut resolve = Resolve::default();
+        let package = resolve
+            .push_str(
+                "test.wit",
+                r#"
+                    package example:bot;
+
+                    interface io {
+                        enum kind {
+                            fast,
+                            slow,
+                        }
+
+                        record point {
+                            x: f64,
+                            y: f64,
+                        }
+
+                        record nested {
+                            origin: point,
+                            label: string,
+                            category: kind,
+                            active: bool,
+                            count: u32,
+                        }
+
+                        type nested-alias = nested;
+
+                        record segment {
+                            start: point,
+                            end: point,
+                        }
+
+                        record wrapper {
+                            inner: nested-alias,
+                            span: segment,
+                            note: string,
+                        }
+
+                        type wrapper-alias = wrapper;
+
+                        get-wrapper: func(flag: bool) -> wrapper-alias;
+                        get-kind: func() -> kind;
+                        set-only: func(value: u32);
+                    }
+
+                    world bot {
+                        import io;
+                    }
+                "#,
+            )
+            .unwrap();
+
+        let generated = generate_from_resolve(&resolve, package, "bot").unwrap();
+        let bridge = &generated.rust_bridge;
+
+        assert!(bridge.contains("fn l_Bot_get_wrapper_flat"));
+        assert!(bridge.contains("fn l_Bot_get_wrapper("));
+        assert!(!bridge.contains("fn l_Bot_get_kind_flat"));
+        assert!(!bridge.contains("fn l_Bot_set_only_flat"));
+        assert!(bridge.contains("lua_pushcclosure(L, l_Bot_get_wrapper_flat, 0);"));
+        assert!(
+            bridge.contains("lua_setfield(L, -2, c\"get_wrapper_flat\".as_ptr());")
+        );
+
+        let flat_start = bridge.find("fn l_Bot_get_wrapper_flat").unwrap();
+        let flat_tail = &bridge[flat_start..];
+        let flat_end = flat_tail.find("\n}\n").unwrap();
+        let flat_body = &flat_tail[..flat_end];
+        assert!(flat_body.contains("let a1 = lua_toboolean(L, 1) != 0;"));
+        assert!(flat_body.contains("let r = crate::example::bot::io::get_wrapper(a1);"));
+        assert!(flat_body.contains("        11\n"));
+
+        let ordered_pushes = [
+            "lua_pushnumber(L, r.inner.origin.x as f64);",
+            "lua_pushnumber(L, r.inner.origin.y as f64);",
+            "lua_pushlstring(L, r.inner.label.as_ptr() as *const c_char, r.inner.label.len());",
+            "lua_pushinteger(L, r.inner.category as i64);",
+            "lua_pushboolean(L, r.inner.active as c_int);",
+            "lua_pushinteger(L, r.inner.count as i64);",
+            "lua_pushnumber(L, r.span.start.x as f64);",
+            "lua_pushnumber(L, r.span.start.y as f64);",
+            "lua_pushnumber(L, r.span.end.x as f64);",
+            "lua_pushnumber(L, r.span.end.y as f64);",
+            "lua_pushlstring(L, r.note.as_ptr() as *const c_char, r.note.len());",
+        ];
+        let mut cursor = 0;
+        for expected in ordered_pushes {
+            let found = flat_body[cursor..]
+                .find(expected)
+                .unwrap_or_else(|| panic!("missing flat push in order: {expected}"));
+            cursor += found + expected.len();
+        }
+
+        assert!(generated.lua_types.contains("function Bot.get_wrapper_flat(flag) end"));
+        assert!(!generated.lua_types.contains("function Bot.get_kind_flat"));
+        assert!(!generated.lua_types.contains("function Bot.set_only_flat"));
+        assert!(generated.lua_types.contains("---@param flag boolean"));
+
+        let flat_doc_start = generated
+            .lua_types
+            .find("--- Flattened variant of `get_wrapper`")
+            .unwrap();
+        let flat_doc_end = generated.lua_types[flat_doc_start..]
+            .find("function Bot.get_wrapper_flat(flag) end")
+            .unwrap()
+            + flat_doc_start;
+        let flat_docs = &generated.lua_types[flat_doc_start..flat_doc_end];
+        assert!(flat_docs.contains("depth-first field order"));
+        assert!(flat_docs.contains(
+            "inner.origin.x, inner.origin.y, inner.label, inner.category, inner.active, inner.count, span.start.x, span.start.y, span.end.x, span.end.y, note"
+        ));
+        let returns: Vec<&str> = flat_docs
+            .lines()
+            .filter_map(|line| line.strip_prefix("---@return "))
+            .collect();
+        assert_eq!(
+            returns,
+            vec![
+                "number", "number", "string", "Kind", "boolean", "integer", "number", "number",
+                "number", "number", "string",
+            ]
+        );
     }
 
     #[test]
