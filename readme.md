@@ -57,6 +57,20 @@ Fuel and performance tips (ticks run at 100 Hz under a fuel and memory budget):
 - `Bot.sleep()` cannot be called during startup (top-level chunk code before ticking begins); the runtime guard rejects it with an error. Call it from `tick()` or `run()`.
 
 
+## WIT Compound Type Mappings
+When extending `bot.wit`, generated Lua bindings and LuaLS types map WIT types as follows:
+- `record` parameters and returns use Lua tables keyed by snake_case field names.
+- `list<T>` and `tuple<...>` use Lua sequence tables indexed from 1 (`{ v1, v2 }`); returns are new tables.
+- `option<T>` maps to `nil` for none, otherwise a value of `T`.
+- `variant` maps to a tagged table `{ tag = "<case-name>", value = <payload> }` using the original WIT case names; unit cases use `value = nil`.
+- `result<ok, err>` uses the same tagged table with tags `"ok"` and `"err"`; unit sides use `value = nil`.
+- `flags` are Lua integer bitmasks (bit N is the Nth flag; up to 64 flags).
+- `char` is an integer Unicode codepoint.
+- Functions returning a record also expose a `<name>_flat` variant that returns the record's leaves in depth-first field order.
+
+Generated `library/magnetar_io.lua` files repeat this convention note in their header. Unsupported WIT resource/handle, future, stream, map, and error-context types fail generation with an explicit error.
+
+
 ## AI Disclosure
 Majority of this code was written by an LLM, it has been reviewed.  
 *I just wanted to focus on writing a Lua based fleet, because I can.*
