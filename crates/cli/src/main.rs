@@ -543,14 +543,447 @@ fn build_bot(
         ));
     }
 
-    let mut wasm = TEMPLATE_WASM.to_vec();
-    let offset = wasm
-        .windows(BUNDLE_MAGIC.len())
-        .position(|w| w == BUNDLE_MAGIC)
-        .ok_or("Missing bundle slot")?;
-    wasm[offset + 16..offset + 20].copy_from_slice(&(payload.len() as u32).to_le_bytes());
-    wasm[offset + 20..offset + 20 + payload.len()].copy_from_slice(&payload);
+    let wasm = patch_bundle(TEMPLATE_WASM, &payload)?;
     Ok((wasm, payload.len()))
+}
+
+const WASM_MAGIC: &[u8] = b"\0asm";
+const COMPONENT_CORE_MODULE_SECTION_ID: u8 = 1;
+const CORE_DATA_SECTION_ID: u8 = 11;
+const CORE_DATA_COUNT_SECTION_ID: u8 = 12;
+const BUNDLE_HEADER_BYTES: usize = 16 + 4;
+
+#[derive(Default)]
+struct LEBReader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> LEBReader<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
+    }
+
+    fn read_byte(&mut self, what: &str) -> Result<u8, String> {
+        let byte = *self
+            .bytes
+            .get(self.pos)
+            .ok_or_else(|| format!("unexpected end of wasm while reading {what}"))?;
+        self.pos += 1;
+        Ok(byte)
+    }
+
+    fn read_u32(&mut self, what: &str) -> Result<u32, String> {
+        let mut result = 0u32;
+        let mut shift = 0u32;
+        for count in 0..5 {
+            let byte = self.read_byte(what)?;
+            let low = (byte & 0x7f) as u32;
+            if count == 4 && low > 0x0f {
+                return Err(format!("{what} LEB128 value overflows u32"));
+            }
+            result |= low << shift;
+            if byte & 0x80 == 0 {
+                return Ok(result);
+            }
+            shift += 7;
+        }
+        Err(format!("{what} LEB128 value is too long"))
+    }
+
+    fn read_sleb_i32(&mut self, what: &str) -> Result<i32, String> {
+        let mut result = 0i64;
+        let mut shift = 0u32;
+        for count in 0..5 {
+            let byte = self.read_byte(what)?;
+            let low = (byte & 0x7f) as i64;
+            if count == 4 {
+                let sign = (low & 0x08) != 0;
+                if sign && (low & 0x70) != 0x70 {
+                    return Err(format!("{what} signed LEB128 value overflows i32"));
+                }
+                if !sign && (low & 0x70) != 0 {
+                    return Err(format!("{what} signed LEB128 value overflows i32"));
+                }
+            }
+            result |= low << shift;
+            shift += 7;
+            if byte & 0x80 == 0 {
+                if shift < 32 && (byte & 0x40) != 0 {
+                    result |= !0i64 << shift;
+                } else if shift >= 32 && (result & (1i64 << 31)) != 0 {
+                    result |= !0i64 << 32;
+                }
+                if result < i32::MIN as i64 || result > i32::MAX as i64 {
+                    return Err(format!("{what} signed LEB128 value overflows i32"));
+                }
+                return Ok(result as i32);
+            }
+        }
+        Err(format!("{what} signed LEB128 value is too long"))
+    }
+
+    fn read_bytes<'b>(&mut self, len: usize, what: &str) -> Result<&'b [u8], String>
+    where
+        'a: 'b,
+    {
+        let end = self
+            .pos
+            .checked_add(len)
+            .ok_or_else(|| format!("{what} length overflows"))?;
+        let bytes = self
+            .bytes
+            .get(self.pos..end)
+            .ok_or_else(|| format!("unexpected end of wasm while reading {what}"))?;
+        self.pos = end;
+        Ok(bytes)
+    }
+
+    fn remaining(&self) -> &'a [u8] {
+        &self.bytes[self.pos..]
+    }
+}
+
+fn write_uleb_u32(out: &mut Vec<u8>, mut value: u32) {
+    loop {
+        let mut byte = (value & 0x7f) as u8;
+        value >>= 7;
+        if value != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if value == 0 {
+            break;
+        }
+    }
+}
+
+fn write_sleb_i32(out: &mut Vec<u8>, value: i32) {
+    let mut value = value as i64;
+    loop {
+        let byte = (value & 0x7f) as u8;
+        value >>= 7;
+        let sign_bit_set = (byte & 0x40) != 0;
+        let done = (value == 0 && !sign_bit_set) || (value == -1 && sign_bit_set);
+        out.push(if done { byte } else { byte | 0x80 });
+        if done {
+            break;
+        }
+    }
+}
+
+struct RawSection<'a> {
+    id: u8,
+    payload: &'a [u8],
+    raw: &'a [u8],
+}
+
+fn parse_sections<'a>(mut bytes: &'a [u8], what: &str) -> Result<Vec<RawSection<'a>>, String> {
+    let mut sections = Vec::new();
+    while !bytes.is_empty() {
+        let section_start = bytes;
+        let mut reader = LEBReader::new(bytes);
+        let id = reader.read_byte(&format!("{what} section id"))?;
+        let size = reader.read_u32(&format!("{what} section size"))? as usize;
+        let payload_start = reader.pos;
+        let payload_end = payload_start
+            .checked_add(size)
+            .ok_or_else(|| format!("{what} section size overflows"))?;
+        if payload_end > bytes.len() {
+            return Err(format!(
+                "truncated {what} section {id}: declares {size} bytes, only {} remain",
+                bytes.len() - payload_start
+            ));
+        }
+        let raw = &section_start[..payload_end];
+        sections.push(RawSection {
+            id,
+            payload: &bytes[payload_start..payload_end],
+            raw,
+        });
+        bytes = &section_start[payload_end..];
+    }
+    Ok(sections)
+}
+
+fn encode_section(id: u8, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(payload.len() + 6);
+    out.push(id);
+    write_uleb_u32(&mut out, payload.len() as u32);
+    out.extend_from_slice(payload);
+    out
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DataSegmentMode {
+    ActiveMemory0,
+    Passive,
+    ActiveExplicit(u32),
+}
+
+struct ParsedDataSegment<'a> {
+    mode: DataSegmentMode,
+    offset: u32,
+    content: &'a [u8],
+    raw: &'a [u8],
+}
+
+fn parse_const_i32_offset_expr(reader: &mut LEBReader<'_>, what: &str) -> Result<u32, String> {
+    let opcode = reader.read_byte(&format!("{what} offset expression"))?;
+    if opcode != 0x41 {
+        return Err(format!(
+            "unsupported {what} offset expression opcode 0x{opcode:02x}; expected i32.const (0x41)"
+        ));
+    }
+    let value = reader.read_sleb_i32(&format!("{what} offset"))?;
+    let end_opcode = reader.read_byte(&format!("{what} offset expression end"))?;
+    if end_opcode != 0x0b {
+        return Err(format!(
+            "unsupported {what} offset expression sequence; expected i32.const <addr>; end"
+        ));
+    }
+    Ok(value as u32)
+}
+
+fn parse_data_segment<'a>(
+    reader: &mut LEBReader<'a>,
+    full: &'a [u8],
+    index: usize,
+) -> Result<ParsedDataSegment<'a>, String> {
+    let raw_start = reader.pos;
+    let flags = reader.read_u32(&format!("data segment {index} flags"))?;
+    let (mode, offset) = match flags {
+        0 => (
+            DataSegmentMode::ActiveMemory0,
+            parse_const_i32_offset_expr(reader, &format!("data segment {index}"))?,
+        ),
+        1 => (DataSegmentMode::Passive, 0),
+        2 => {
+            let memidx = reader.read_u32(&format!("data segment {index} memory index"))?;
+            (
+                DataSegmentMode::ActiveExplicit(memidx),
+                parse_const_i32_offset_expr(reader, &format!("data segment {index}"))?,
+            )
+        }
+        other => {
+            return Err(format!(
+                "unsupported data segment flags {other} in core module data segment {index}"
+            ));
+        }
+    };
+    let len = reader.read_u32(&format!("data segment {index} length"))? as usize;
+    let content = reader.read_bytes(len, &format!("data segment {index} content"))?;
+    let raw = &full[raw_start..reader.pos];
+    Ok(ParsedDataSegment {
+        mode,
+        offset,
+        content,
+        raw,
+    })
+}
+
+fn parse_data_section<'a>(payload: &'a [u8]) -> Result<(u32, Vec<ParsedDataSegment<'a>>), String> {
+    let mut reader = LEBReader::new(payload);
+    let count = reader.read_u32("data section segment count")?;
+    let mut segments = Vec::with_capacity(count as usize);
+    for index in 0..count as usize {
+        segments.push(parse_data_segment(&mut reader, payload, index)?);
+    }
+    if !reader.remaining().is_empty() {
+        return Err(format!(
+            "data section has {} trailing bytes after {count} segments",
+            reader.remaining().len()
+        ));
+    }
+    Ok((count, segments))
+}
+
+fn encode_active_segment(offset: u32, content: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(content.len() + 16);
+    write_uleb_u32(&mut out, 0); // flags = 0: active, memory 0, offset expr
+    out.push(0x41); // i32.const
+    write_sleb_i32(&mut out, offset as i32);
+    out.push(0x0b); // end
+    write_uleb_u32(&mut out, content.len() as u32);
+    out.extend_from_slice(content);
+    out
+}
+
+fn patch_bundle(template: &[u8], payload: &[u8]) -> Result<Vec<u8>, String> {
+    if template.len() < 8 || &template[..4] != WASM_MAGIC {
+        return Err("template is not a WebAssembly binary".to_string());
+    }
+    if payload.len() > BUNDLE_CAPACITY {
+        return Err(format!(
+            "Bundle ({} bytes) exceeds {} byte capacity",
+            payload.len(),
+            BUNDLE_CAPACITY
+        ));
+    }
+
+    let component_sections = parse_sections(&template[8..], "component")?;
+    let mut patched_component = Vec::with_capacity(template.len());
+    patched_component.extend_from_slice(&template[..8]);
+
+    let mut patched_modules = 0usize;
+    for section in component_sections {
+        if section.id == COMPONENT_CORE_MODULE_SECTION_ID
+            && section.payload.len() >= 8
+            && &section.payload[..4] == WASM_MAGIC
+            && section
+                .payload
+                .windows(BUNDLE_MAGIC.len())
+                .any(|w| w == BUNDLE_MAGIC)
+        {
+            if patched_modules > 0 {
+                return Err("template has multiple core modules containing the bundle slot".into());
+            }
+            patched_modules += 1;
+            let core_module = patch_core_module(section.payload, payload)?;
+            patched_component.extend_from_slice(&encode_section(section.id, &core_module));
+        } else {
+            patched_component.extend_from_slice(section.raw);
+        }
+    }
+    if patched_modules == 0 {
+        return Err("Missing bundle slot in template core module".to_string());
+    }
+    Ok(patched_component)
+}
+
+fn patch_core_module(module: &[u8], payload: &[u8]) -> Result<Vec<u8>, String> {
+    if module.len() < 8 || &module[..4] != WASM_MAGIC {
+        return Err("nested core module is not a WebAssembly module".to_string());
+    }
+    let core_sections = parse_sections(&module[8..], "core module")?;
+
+    let data_section_index = core_sections
+        .iter()
+        .position(|section| section.id == CORE_DATA_SECTION_ID)
+        .ok_or("core module has no data section")?;
+    if core_sections
+        .iter()
+        .filter(|section| section.id == CORE_DATA_SECTION_ID)
+        .count()
+        > 1
+    {
+        return Err("core module has multiple data sections".to_string());
+    }
+
+    let original_data_section = &core_sections[data_section_index];
+    let (original_count, mut segments) = parse_data_section(original_data_section.payload)?;
+    let mut rebuilt_segments: Vec<Vec<u8>> = Vec::with_capacity(segments.len() + 1);
+    let mut suffix_segment: Option<Vec<u8>> = None;
+    let mut patched = false;
+
+    for (index, segment) in segments.drain(..).enumerate() {
+        let searchable = matches!(
+            segment.mode,
+            DataSegmentMode::ActiveMemory0 | DataSegmentMode::ActiveExplicit(_)
+        );
+        let magic_offset = if searchable {
+            segment
+                .content
+                .windows(BUNDLE_MAGIC.len())
+                .position(|w| w == BUNDLE_MAGIC)
+        } else {
+            None
+        };
+        let Some(magic_idx) = magic_offset else {
+            rebuilt_segments.push(segment.raw.to_vec());
+            continue;
+        };
+        if patched {
+            return Err("multiple data segments contain the bundle slot".to_string());
+        }
+        if let DataSegmentMode::ActiveExplicit(memidx) = segment.mode {
+            if memidx != 0 {
+                return Err(format!(
+                    "bundle slot is in memory {memidx}; only memory 0 is supported"
+                ));
+            }
+        }
+        let slot_end = magic_idx
+            .checked_add(BUNDLE_HEADER_BYTES + BUNDLE_CAPACITY)
+            .ok_or("bundle slot offset overflow")?;
+        if slot_end > segment.content.len() {
+            return Err(format!(
+                "data segment {index} at offset {} contains the bundle magic at byte {magic_idx} \
+                 but is only {} bytes long (need at least {slot_end} bytes for the 16-byte magic, \
+                 4-byte length, and {BUNDLE_CAPACITY}-byte buffer)",
+                segment.offset,
+                segment.content.len()
+            ));
+        }
+        let mut prefix_content =
+            Vec::with_capacity(magic_idx + BUNDLE_HEADER_BYTES + payload.len());
+        prefix_content.extend_from_slice(&segment.content[..magic_idx + 16]);
+        prefix_content.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        prefix_content.extend_from_slice(payload);
+
+        let suffix_content = &segment.content[slot_end..];
+        let suffix_offset = segment
+            .offset
+            .checked_add(slot_end as u32)
+            .ok_or("bundle suffix memory offset overflow")?;
+
+        rebuilt_segments.push(encode_active_segment(segment.offset, &prefix_content));
+        if !suffix_content.is_empty() {
+            suffix_segment = Some(encode_active_segment(suffix_offset, suffix_content));
+        }
+        patched = true;
+    }
+    if !patched {
+        return Err("data section does not contain an active bundle segment".to_string());
+    }
+    // Append the suffix segment at the end instead of inserting it in place:
+    // later data segments keep their indices, preserving any `memory.init` /
+    // `data.drop` references in the core module.
+    let suffix_added = suffix_segment.is_some();
+    if let Some(suffix) = suffix_segment {
+        rebuilt_segments.push(suffix);
+    }
+
+    let new_count = original_count
+        .checked_add(if suffix_added { 1 } else { 0 })
+        .ok_or("data segment count overflow")?;
+    let mut data_payload = Vec::new();
+    write_uleb_u32(&mut data_payload, new_count);
+    for segment in &rebuilt_segments {
+        data_payload.extend_from_slice(segment);
+    }
+
+    let mut out = Vec::with_capacity(module.len());
+    out.extend_from_slice(&module[..8]);
+    for (index, section) in core_sections.iter().enumerate() {
+        if index == data_section_index {
+            out.extend_from_slice(&encode_section(section.id, &data_payload));
+        } else if section.id == CORE_DATA_COUNT_SECTION_ID {
+            let mut reader = LEBReader::new(section.payload);
+            let old_count = reader.read_u32("data count section count")?;
+            if !reader.remaining().is_empty() {
+                return Err("data count section has trailing bytes".to_string());
+            }
+            if old_count != original_count {
+                return Err(format!(
+                    "data count section declares {old_count} segments but data section has {original_count}"
+                ));
+            }
+            let new_count = if suffix_added {
+                old_count
+                    .checked_add(1)
+                    .ok_or("data count section count overflow")?
+            } else {
+                old_count
+            };
+            let mut count_payload = Vec::new();
+            write_uleb_u32(&mut count_payload, new_count);
+            out.extend_from_slice(&encode_section(section.id, &count_payload));
+        } else {
+            out.extend_from_slice(section.raw);
+        }
+    }
+    Ok(out)
 }
 
 fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -613,4 +1046,174 @@ fn collect_lua_files(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct BundleLayout<'a> {
+        original_offset: u32,
+        magic_idx: usize,
+        prefix_before_magic: &'a [u8],
+        suffix: &'a [u8],
+        segment_count: usize,
+        data_count: u32,
+        data_count_present: bool,
+    }
+
+    fn bundle_layout(wasm: &[u8]) -> BundleLayout<'_> {
+        let component_sections = parse_sections(&wasm[8..], "component").unwrap();
+        let module = component_sections
+            .iter()
+            .find(|section| {
+                section.id == COMPONENT_CORE_MODULE_SECTION_ID
+                    && section.payload.starts_with(WASM_MAGIC)
+                    && section
+                        .payload
+                        .windows(BUNDLE_MAGIC.len())
+                        .any(|w| w == BUNDLE_MAGIC)
+            })
+            .expect("core module containing bundle")
+            .payload;
+        let core_sections = parse_sections(&module[8..], "core module").unwrap();
+        let data_payload = core_sections
+            .iter()
+            .find(|section| section.id == CORE_DATA_SECTION_ID)
+            .expect("data section")
+            .payload;
+        let (width, segments) = parse_data_section(data_payload).unwrap();
+        let segment = segments
+            .iter()
+            .find(|segment| {
+                matches!(segment.mode, DataSegmentMode::ActiveMemory0)
+                    && segment
+                        .content
+                        .windows(BUNDLE_MAGIC.len())
+                        .any(|w| w == BUNDLE_MAGIC)
+            })
+            .expect("active bundle segment");
+        let magic_idx = segment
+            .content
+            .windows(BUNDLE_MAGIC.len())
+            .position(|w| w == BUNDLE_MAGIC)
+            .unwrap();
+        let suffix_start = magic_idx + BUNDLE_HEADER_BYTES + BUNDLE_CAPACITY;
+        assert!(suffix_start <= segment.content.len());
+        let data_count_section = core_sections
+            .iter()
+            .find(|section| section.id == CORE_DATA_COUNT_SECTION_ID);
+        let (data_count, data_count_present) = if let Some(section) = data_count_section {
+            let mut reader = LEBReader::new(section.payload);
+            (reader.read_u32("count").unwrap(), true)
+        } else {
+            (width, false)
+        };
+        BundleLayout {
+            original_offset: segment.offset,
+            magic_idx,
+            prefix_before_magic: &segment.content[..magic_idx],
+            suffix: &segment.content[suffix_start..],
+            segment_count: segments.len(),
+            data_count,
+            data_count_present,
+        }
+    }
+
+    #[test]
+    fn patch_bundle_stores_payload_without_zero_padding() {
+        let payload: Vec<u8> = (0..200u32).map(|i| (i * 7) as u8).collect();
+        let layout = bundle_layout(TEMPLATE_WASM);
+        let patched = patch_bundle(TEMPLATE_WASM, &payload).unwrap();
+
+        assert!(patched.len() < TEMPLATE_WASM.len() - 500_000);
+
+        let offset = patched
+            .windows(BUNDLE_MAGIC.len())
+            .position(|w| w == BUNDLE_MAGIC)
+            .expect("magic in patched wasm");
+        let mut pos = offset + 16;
+        let payload_len = read_u32_le(&patched, &mut pos).unwrap();
+        assert_eq!(payload_len, payload.len());
+        assert_eq!(&patched[pos..pos + payload_len], payload.as_slice());
+
+        let component_sections = parse_sections(&patched[8..], "component").unwrap();
+        let module = component_sections
+            .iter()
+            .find(|section| {
+                section.id == COMPONENT_CORE_MODULE_SECTION_ID
+                    && section.payload.starts_with(WASM_MAGIC)
+                    && section
+                        .payload
+                        .windows(BUNDLE_MAGIC.len())
+                        .any(|w| w == BUNDLE_MAGIC)
+            })
+            .unwrap()
+            .payload;
+        let core_sections = parse_sections(&module[8..], "core module").unwrap();
+        let data_payload = core_sections
+            .iter()
+            .find(|section| section.id == CORE_DATA_SECTION_ID)
+            .unwrap()
+            .payload;
+        let (segment_count, segments) = parse_data_section(data_payload).unwrap();
+        let data_count_section = core_sections
+            .iter()
+            .find(|section| section.id == CORE_DATA_COUNT_SECTION_ID);
+        if let Some(section) = data_count_section {
+            let mut reader = LEBReader::new(section.payload);
+            assert_eq!(reader.read_u32("count").unwrap(), layout.data_count + 1);
+            assert!(layout.data_count_present);
+        } else {
+            assert!(!layout.data_count_present);
+        }
+        assert_eq!(segment_count as usize, layout.segment_count + 1);
+        let bundle_segment = segments
+            .iter()
+            .find(|segment| {
+                matches!(segment.mode, DataSegmentMode::ActiveMemory0)
+                    && segment
+                        .content
+                        .windows(BUNDLE_MAGIC.len())
+                        .any(|w| w == BUNDLE_MAGIC)
+            })
+            .unwrap();
+        assert_eq!(bundle_segment.offset, layout.original_offset);
+        assert_eq!(
+            &bundle_segment.content[..layout.magic_idx],
+            layout.prefix_before_magic
+        );
+        let suffix_segments: Vec<_> = segments
+            .iter()
+            .filter(|segment| {
+                segment.offset as usize
+                    == layout.original_offset as usize
+                        + layout.magic_idx
+                        + BUNDLE_HEADER_BYTES
+                        + BUNDLE_CAPACITY
+            })
+            .collect();
+        assert_eq!(suffix_segments.len(), 1);
+        assert_eq!(suffix_segments[0].content, layout.suffix);
+    }
+
+    #[test]
+    fn patch_bundle_rejects_oversized_payload() {
+        let payload = vec![0u8; BUNDLE_CAPACITY + 1];
+        let err = patch_bundle(TEMPLATE_WASM, &payload).unwrap_err();
+        assert!(err.contains("exceeds"));
+    }
+
+    #[test]
+    fn patch_bundle_accepts_full_capacity_payload() {
+        let payload: Vec<u8> = (0..BUNDLE_CAPACITY).map(|i| (i % 251) as u8).collect();
+        let patched = patch_bundle(TEMPLATE_WASM, &payload).unwrap();
+        let offset = patched
+            .windows(BUNDLE_MAGIC.len())
+            .position(|w| w == BUNDLE_MAGIC)
+            .unwrap();
+        let mut pos = offset + 16;
+        assert_eq!(read_u32_le(&patched, &mut pos).unwrap(), BUNDLE_CAPACITY);
+        assert_eq!(&patched[pos..pos + BUNDLE_CAPACITY], payload.as_slice());
+    }
 }
