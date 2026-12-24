@@ -14,6 +14,16 @@ interface io {
         invalid,
     }
 
+    record radar-contact {
+        /// Type of echo detected by the scan.
+        kind: contact-type,
+        /// Maximum absolute rounding error in world units, equal to half the rounding step.
+        distance-error: f32,
+        /// Rounded distance in world units. Asteroid contacts measure to the surface.
+        distance: f64,
+    }
+
+    /// Deprecated. Use the distance-error field of radar-contact.
     enum signal-quality {
         faint,
         fair,
@@ -45,8 +55,113 @@ interface io {
         angular-velocity: f32,
     }
 
+    record vector {
+        /// Local X, positive to the right.
+        x: f64,
+        /// Local Y, positive forward.
+        y: f64,
+    }
+
+    record thruster-config {
+        /// Offset from the craft's center in world units.
+        mount: vector,
+        /// Unit vector of the applied force in craft coordinates.
+        direction: vector,
+        /// Force at 100% thrust. Linear acceleration equals this force divided by the craft's mass.
+        max-force: f64,
+    }
+
+    record reaction-wheel-config {
+        /// Torque at 100% power. Angular acceleration equals this torque divided by the craft's moment of inertia.
+        max-torque: f64,
+    }
+
+    enum ammo-kind {
+        projectile,
+        missile,
+    }
+
+    record splash-config {
+        /// Blast radius in world units.
+        radius: f64,
+        /// Damage to nearby craft in hit points.
+        damage: u32,
+    }
+
+    record warhead-config {
+        /// Direct impact damage in hit points.
+        damage: u32,
+        /// Blast on impact or self-destruction, if any.
+        splash: option<splash-config>,
+    }
+
+    record ammo-config {
+        /// Kind of ammunition fired by this turret.
+        kind: ammo-kind,
+        /// Speed along the barrel relative to the firing craft, in units per second.
+        launch-speed: f64,
+        /// Direct impact damage in hit points.
+        damage: u32,
+        /// Blast around the impact or expiry point, if any.
+        splash: option<splash-config>,
+    }
+
+    record turret-config {
+        /// Offset from the craft's center in world units.
+        mount: vector,
+        /// Starting angle in radians counterclockwise from local forward.
+        initial-angle: f32,
+        /// Maximum rotation speed in radians per second.
+        turn-rate: f64,
+        /// Distance from the mount to the muzzle in world units.
+        barrel-length: f64,
+        /// Minimum number of ticks between shots.
+        reload-ticks: u32,
+        /// Shots at spawn. Absent for unlimited ammunition.
+        ammo-limit: option<u16>,
+        ammo: ammo-config,
+    }
+
+    record jammer-config {
+        /// Maximum interference distance in world units.
+        reach: f64,
+        /// Jamming power at the narrowest beam width.
+        max-power: f64,
+    }
+
+    record radar-config {
+        /// Clear range at the widest beam width, in world units.
+        wide-range: f64,
+        /// Installed jammer, if any.
+        jammer: option<jammer-config>,
+    }
+
+    record craft-config {
+        /// Mass of this craft.
+        mass: f64,
+        /// Hull width (X) and length (Y) in world units.
+        size: vector,
+        /// Rotational inertia about the craft's center.
+        moment-of-inertia: f64,
+        /// Hit points at spawn.
+        max-health: u32,
+        /// Thrusters in thrust control ID order.
+        thrusters: list<thruster-config>,
+        /// Reaction wheels in torque control ID order.
+        reaction-wheels: list<reaction-wheel-config>,
+        /// Turrets in turret control ID order.
+        turrets: list<turret-config>,
+        radar: radar-config,
+        /// The missile's own warhead. Absent for ships.
+        warhead: option<warhead-config>,
+    }
+
     /// Returns the type of craft running this instance.
     get-type: func() -> craft-type;
+
+    /// Returns this craft's fixed configuration from component initialization onward.
+    /// Each call copies the component lists into bot memory. List indices are control IDs.
+    get-config: func() -> craft-config;
 
     /// Sets a thruster's power as a percentage. Invalid IDs and percentages are ignored.
     set-thrust: func(id: u8, value: f32);
@@ -60,8 +175,8 @@ interface io {
     set-turret-angle: func(id: u8, angle: f32);
 
     /// Sets the lifetime of new shells fired by this gun, counting the firing tick.
-    /// Zero restores the scene default. Calls with invalid values, unknown IDs or missile
-    /// launcher IDs are ignored.
+    /// In the Arena, zero disables the burst timer for new shells.
+    /// Calls with invalid values, unknown IDs or missile launcher IDs are ignored.
     set-shell-ttl: func(id: u8, ticks: u32);
 
     /// Returns the turret's angle in ship-local radians at the start of the tick,
@@ -80,6 +195,15 @@ interface io {
     /// Returns -1 for unlimited ammo and 0 for an empty turret or an invalid ID.
     get-turret-ammo: func(id: u8) -> s32;
 
+    /// Returns this craft's remaining hit points at the start of the tick.
+    /// During initialization, returns the craft's maximum health.
+    get-health: func() -> u32;
+
+    /// Requests destruction of this craft before it moves or fires this tick.
+    /// Missiles deal splash damage at their current center. Ships cause no blast.
+    /// Repeated calls in one tick count as one request.
+    self-destruct: func();
+
     /// Returns the craft's motion at the start of the tick. The snapshot stays fixed throughout the tick.
     get-motion: func() -> motion;
 
@@ -93,7 +217,7 @@ interface io {
     /// Returns true if the craft has a jammer.
     can-jam: func() -> bool;
 
-    /// Sends one 64-bit payload to your other craft within the beam.
+    /// Sends one 64-bit payload to the same player's other craft within the beam.
     /// Invalid angles and widths are ignored.
     send-radar: func(angle: f32, width: f32, payload: u64);
 
@@ -105,17 +229,22 @@ interface io {
 
     /// Returns the number of radar contacts from the previous tick. Contacts are ordered strongest first.
     radar-contact-count: func() -> s32;
-    /// Returns the contact type, or invalid for an out-of-range index.
+    /// Returns the contact at the given index. An out-of-range index returns
+    /// invalid for kind and zero for both distance and distance error.
+    get-radar-contact: func(index: s32) -> radar-contact;
+
+    /// Deprecated. Use get-radar-contact(index).kind.
+    /// Returns invalid for an out-of-range index.
     radar-contact-type: func(index: s32) -> contact-type;
-    /// Returns the rounded distance in world units. Asteroid contacts measure to the surface.
-    /// Returns zero for an invalid index.
+    /// Deprecated. Use get-radar-contact(index).distance.
+    /// Returns zero for an out-of-range index.
     radar-contact-distance: func(index: s32) -> f64;
+    /// Deprecated. Use get-radar-contact(index).distance-error for the maximum rounding error.
     /// Returns the signal quality, or invalid for an out-of-range index.
     radar-contact-quality: func(index: s32) -> signal-quality;
 
     /// Returns true in local play and false in the Arena and during validation.
-    /// Check this before formatting expensive debug strings. The drawing limit and viewer
-    /// visibility settings do not affect the result.
+    /// The drawing limit and viewer visibility settings do not affect the result.
     debug-enabled: func() -> bool;
 
     /// Draws a circle at a world-space position in the local viewer and replay.
@@ -131,7 +260,7 @@ interface io {
     debug-line: func(start-x: f64, start-y: f64, end-x: f64, end-y: f64, duration: u32, color: u32);
 
     /// Draws text at a world-space position in the local viewer and replay.
-    /// Labels fade to points at distant zoom by default. Hover over a point to read its label.
+    /// Labels fade to points at distant zoom by default. Hovering over a point reveals its label.
     /// Color uses the low 24 bits as 0xRRGGBB. Duration counts bot ticks starting with the
     /// current frame. Zero lasts until the session ends.
     /// Non-finite positions are ignored. The Arena discards calls to this function.
@@ -151,7 +280,7 @@ interface io {
     sleep: func();
 }
 
-/// Default bot contract. Return from tick or call sleep to advance one tick.
+/// Default bot contract. Returning from tick or calling sleep advances one tick.
 world bot {
     import io;
     /// Runs one craft's bot. Returning submits its outputs and starts a new call on the next tick.
