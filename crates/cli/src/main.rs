@@ -4,8 +4,8 @@ use notify::{Event, RecursiveMode, Watcher};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
-use std::sync::mpsc;
+use std::process::{Child, ExitCode};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
 use wasmtime::component::{Component, Linker, bindgen};
@@ -299,20 +299,57 @@ fn print_info(wasm_file: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn stop_child(child: &mut Option<std::process::Child>) {
-    if let Some(mut prev) = child.take() {
-        let _ = prev.kill();
-        let _ = prev.wait();
+struct WatchChild {
+    child: Arc<Mutex<Option<Child>>>,
+}
+
+impl WatchChild {
+    fn new(child: Arc<Mutex<Option<Child>>>) -> Self {
+        Self { child }
+    }
+
+    fn stop(&self) {
+        let child = {
+            let mut guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
+            guard.take()
+        };
+        if let Some(mut child) = child {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    fn is_running(&self) -> bool {
+        let mut guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(child) = guard.as_mut() else {
+            return false;
+        };
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                *guard = None;
+                false
+            }
+            _ => true,
+        }
+    }
+
+    fn start(&self, cmd: &[String]) {
+        self.stop();
+        let Some((prog, args)) = cmd.split_first() else {
+            return;
+        };
+        match std::process::Command::new(prog).args(args).spawn() {
+            Ok(child) => {
+                *self.child.lock().unwrap_or_else(|e| e.into_inner()) = Some(child);
+            }
+            Err(e) => eprintln!("[watch] Failed to run `{prog}`: {e}"),
+        }
     }
 }
 
-fn start_child(child: &mut Option<std::process::Child>, cmd: &[String]) {
-    let Some((prog, args)) = cmd.split_first() else {
-        return;
-    };
-    match std::process::Command::new(prog).args(args).spawn() {
-        Ok(proc) => *child = Some(proc),
-        Err(e) => eprintln!("[watch] Failed to run `{prog}`: {e}"),
+impl Drop for WatchChild {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -335,8 +372,24 @@ fn watch_bot(lua_dir: &Path, out_wasm: &Path, strip: bool, cmd: &[String]) -> Re
         return Err(format!("Directory not found: {}", lua_dir.display()));
     }
 
+    let child_state: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
+    let ctrlc_child = Arc::clone(&child_state);
+    ctrlc::set_handler(move || {
+        let child = {
+            let mut guard = ctrlc_child.lock().unwrap_or_else(|e| e.into_inner());
+            guard.take()
+        };
+        if let Some(mut child) = child {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        eprintln!("\n[watch] Interrupted; stopped child process");
+        std::process::exit(130);
+    })
+    .map_err(|e| format!("Failed to install Ctrl+C handler: {e}"))?;
+    let child = WatchChild::new(child_state);
+
     let mut compiler = BytecodeCompiler::new()?;
-    let mut child: Option<std::process::Child> = None;
 
     match build_bot(&mut compiler, lua_dir, strip) {
         Ok((wasm, used)) => {
@@ -347,7 +400,7 @@ fn watch_bot(lua_dir: &Path, out_wasm: &Path, strip: bool, cmd: &[String]) -> Re
                 format_usage(used),
                 lua_dir.display()
             );
-            start_child(&mut child, cmd);
+            child.start(cmd);
         }
         Err(e) => eprintln!("[watch] Build failed: {e}"),
     }
@@ -376,7 +429,7 @@ fn watch_bot(lua_dir: &Path, out_wasm: &Path, strip: bool, cmd: &[String]) -> Re
 
         match build_bot(&mut compiler, lua_dir, strip) {
             Ok((wasm, used)) => {
-                stop_child(&mut child);
+                child.stop();
                 if let Err(e) = write_file_atomic(out_wasm, &wasm) {
                     eprintln!("[watch] Failed to write {}: {e}", out_wasm.display());
                     continue;
@@ -386,11 +439,11 @@ fn watch_bot(lua_dir: &Path, out_wasm: &Path, strip: bool, cmd: &[String]) -> Re
                     out_wasm.display(),
                     format_usage(used)
                 );
-                start_child(&mut child, cmd);
+                child.start(cmd);
             }
             Err(e) => {
                 eprintln!("[watch] Build error: {e}");
-                if child.is_some() {
+                if child.is_running() {
                     eprintln!(
                         "[watch] Previous bot process is still running; {} was not updated",
                         out_wasm.display()
