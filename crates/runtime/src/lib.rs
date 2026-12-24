@@ -162,6 +162,18 @@ unsafe extern "C-unwind" fn load_bundled(L: *mut lua_State) -> c_int {
 
 static mut LUA_STATE: *mut lua_State = core::ptr::null_mut();
 
+/// Stops the Wasm instance with a trap; used for unrecoverable runtime errors.
+fn trap() -> ! {
+	#[cfg(target_arch = "wasm32")]
+	unsafe {
+		core::arch::wasm32::unreachable()
+	}
+	#[cfg(not(target_arch = "wasm32"))]
+	{
+		panic!("wasm trap requested")
+	}
+}
+
 unsafe fn push_traceback_handler(l: *mut lua_State) -> c_int {
 	unsafe {
 		lua_getglobal(l, c"debug".as_ptr());
@@ -191,6 +203,10 @@ unsafe fn get_or_init_lua() -> *mut lua_State {
 		libc_shims::preserve_shims();
 
 		let l = luaL_newstate();
+		if l.is_null() {
+			eprintln!("Luamagnetar runtime: failed to allocate Lua state (out of memory)");
+			trap();
+		}
 		for (name, func) in [
 			(c"_G", luaopen_base as lua_CFunction),
 			(c"package", luaopen_package),
@@ -241,6 +257,10 @@ impl Guest for Bot {
 			if has_run {
 				if RUN_THREAD.is_null() {
 					let co = lua_newthread(l);
+					if co.is_null() {
+						eprintln!("Luamagnetar runtime: failed to create Lua thread (out of memory)");
+						trap();
+					}
 					lua_setglobal(l, c"__magnetar_run_co".as_ptr()); // anchor in global so GC never collects it
 					lua_getglobal(co, c"run".as_ptr());
 					RUN_THREAD = co;
