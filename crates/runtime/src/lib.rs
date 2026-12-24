@@ -3,6 +3,7 @@
 mod libc_shims;
 
 use core::ffi::{c_char, c_int};
+use core::sync::atomic::{AtomicBool, Ordering};
 use mlua_sys::*;
 use luamagnetar_shared::{BUNDLE_CAPACITY, BUNDLE_MAGIC};
 
@@ -239,6 +240,17 @@ unsafe extern "C-unwind" fn load_bundled(L: *mut lua_State) -> c_int {
 // }
 
 static mut LUA_STATE: *mut lua_State = core::ptr::null_mut();
+static STARTUP_COMPLETE: AtomicBool = AtomicBool::new(false);
+
+/// Guards the host `Bot.sleep` import during startup, where it would trap.
+unsafe extern "C-unwind" fn l_Bot_sleep_guarded(L: *mut lua_State) -> c_int {
+	unsafe {
+		if !STARTUP_COMPLETE.load(Ordering::Acquire) {
+			return luaL_error(L, c"cannot call Bot.sleep() during startup".as_ptr());
+		}
+		l_Bot_sleep(L)
+	}
+}
 
 /// Stops the Wasm instance with a trap; used for unrecoverable runtime errors.
 fn trap() -> ! {
@@ -350,6 +362,11 @@ unsafe fn get_or_init_lua() -> *mut lua_State {
 		// lua_setglobal(l, c"print".as_ptr());
 
 		register_Bot(l);
+		lua_getglobal(l, c"Bot".as_ptr());
+		lua_pushcfunction(l, l_Bot_sleep_guarded);
+		lua_setfield(l, -2, c"sleep".as_ptr());
+		lua_pop(l, 1);
+
 		if !register_bundled_modules(l) {
 			eprintln!("Luamagnetar runtime: corrupt or truncated Lua bundle");
 			trap();
@@ -365,6 +382,8 @@ unsafe fn get_or_init_lua() -> *mut lua_State {
 			trap();
 		}
 		lua_remove(l, errfunc);
+
+		STARTUP_COMPLETE.store(true, Ordering::Release);
 
 		LUA_STATE = l;
 		l
