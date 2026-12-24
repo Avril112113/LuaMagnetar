@@ -26,45 +26,41 @@ bindgen!({
 
 const STARTER_MAIN_LUA: &str = r#"print("Magnetar Lua bot initialized!")
 
--- Local aliases are captured as upvalues by tick()/run(), avoiding global
--- lookups on the hot path. Precompute constants once at chunk load.
-local Bot = Bot
-local yield = coroutine.yield
-local get_motion_flat = Bot.get_motion_flat
-local scan_radar = Bot.scan_radar
-local set_thrust = Bot.set_thrust
-local debug_enabled = Bot.debug_enabled
-local debug_text_relative = Bot.debug_text_relative
+-- Precompute constants once at chunk load.
 local SCAN_WIDTH = math.rad(30)
+
+-- Tip: for maximum fuel efficiency you can localize hot lookups at the top of
+-- the chunk so tick()/run() capture them as upvalues, for example:
+-- local get_motion_flat, scan_radar = Bot.get_motion_flat, Bot.scan_radar
 
 -- Option A: Per-frame callback (called once every tick, 100 Hz)
 function tick()
 	-- Flat accessor returns position.x, position.y, velocity.x, velocity.y,
 	-- heading, angular_velocity in order without allocating nested tables.
-	local x, y, vx, vy, heading, angular_velocity = get_motion_flat()
-	scan_radar(0.0, SCAN_WIDTH)
-	set_thrust(0, 25.0)
+	local x, y, vx, vy, heading, angular_velocity = Bot.get_motion_flat()
+	Bot.scan_radar(0.0, SCAN_WIDTH)
+	Bot.set_thrust(0, 25.0)
 
-	if debug_enabled() then
+	if Bot.debug_enabled() then
 		-- Format debug strings only when debugging is enabled.
-		debug_text_relative(0.0, 2.5, string.format("hdg: %.2f", heading), 1, 0x71D6C8)
+		Bot.debug_text_relative(0.0, 2.5, string.format("hdg: %.2f", heading), 1, 0x71D6C8)
 	end
 end
 
 -- Option B: Imperative coroutine loop (uncomment `run` and remove `tick` above)
--- Both `coroutine.yield()` (aliased as yield) and `Bot.sleep()` advance one tick.
+-- Both `coroutine.yield()` and `Bot.sleep()` advance one tick.
 --[[
 function run()
 	while true do
-		local x, y, vx, vy, heading, angular_velocity = get_motion_flat()
-		scan_radar(0.0, SCAN_WIDTH)
-		set_thrust(0, 25.0)
+		local x, y, vx, vy, heading, angular_velocity = Bot.get_motion_flat()
+		Bot.scan_radar(0.0, SCAN_WIDTH)
+		Bot.set_thrust(0, 25.0)
 
-		if debug_enabled() then
-			debug_text_relative(0.0, 2.5, string.format("hdg: %.2f", heading), 1, 0x71D6C8)
+		if Bot.debug_enabled() then
+			Bot.debug_text_relative(0.0, 2.5, string.format("hdg: %.2f", heading), 1, 0x71D6C8)
 		end
 
-		yield() -- or Bot.sleep()
+		coroutine.yield() -- or Bot.sleep()
 	end
 end
 ]]
