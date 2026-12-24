@@ -474,6 +474,8 @@ unsafe fn get_or_init_lua() -> *mut lua_State {
 		}
 		lua_remove(l, errfunc);
 
+		resolve_entry_point(l);
+
 		STARTUP_COMPLETE.store(true, Ordering::Release);
 
 		LUA_STATE = l;
@@ -481,74 +483,109 @@ unsafe fn get_or_init_lua() -> *mut lua_State {
 	}
 }
 
-struct Bot;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EntryMode {
+	None,
+	Run,
+	Tick,
+}
+
+static mut ENTRY_MODE: EntryMode = EntryMode::None;
+static mut ENTRY_REF: c_int = LUA_NOREF;
 static mut RUN_THREAD: *mut lua_State = core::ptr::null_mut();
+
+/// Resolves `run` or `tick` once after `main` loads and caches its registry ref.
+unsafe fn resolve_entry_point(l: *mut lua_State) {
+	unsafe {
+		lua_getglobal(l, c"run".as_ptr());
+		if lua_isfunction(l, -1) != 0 {
+			ENTRY_MODE = EntryMode::Run;
+			ENTRY_REF = luaL_ref(l, LUA_REGISTRYINDEX);
+			return;
+		}
+		lua_pop(l, 1);
+
+		lua_getglobal(l, c"tick".as_ptr());
+		if lua_isfunction(l, -1) != 0 {
+			ENTRY_MODE = EntryMode::Tick;
+			ENTRY_REF = luaL_ref(l, LUA_REGISTRYINDEX);
+			return;
+		}
+		lua_pop(l, 1);
+
+		ENTRY_MODE = EntryMode::None;
+		ENTRY_REF = LUA_NOREF;
+	}
+}
+
+/// Resumes the persistent `run()` coroutine (supports `coroutine.yield()` and `Bot.sleep()`).
+unsafe fn run_tick(l: *mut lua_State) {
+	unsafe {
+		if RUN_THREAD.is_null() {
+			let co = lua_newthread(l);
+			if co.is_null() {
+				eprintln!("Luamagnetar runtime: failed to create Lua thread (out of memory)");
+				trap();
+			}
+			luaL_ref(l, LUA_REGISTRYINDEX); // anchor thread in registry so GC never collects it
+			RUN_THREAD = co;
+		}
+
+		let co = RUN_THREAD;
+		if lua_status(co) != LUA_YIELD {
+			lua_rawgeti(co, LUA_REGISTRYINDEX, ENTRY_REF as lua_Integer);
+		}
+
+		let mut nres: c_int = 0;
+		let status = lua_resume(co, l, 0, &mut nres);
+
+		if status == LUA_YIELD {
+			if nres > 0 {
+				lua_pop(co, nres);
+			}
+			lua_gc(l, LUA_GCSTEP, 2);
+		} else if status == LUA_OK {
+			if nres > 0 {
+				lua_pop(co, nres);
+			}
+			if lua_closethread(co, core::ptr::null_mut()) != LUA_OK {
+				report_lua_error(l, co);
+				trap();
+			}
+			lua_gc(l, LUA_GCSTEP, 2);
+		} else {
+			report_lua_error(l, co);
+			trap();
+		}
+	}
+}
+
+unsafe fn tick_callback(l: *mut lua_State) {
+	unsafe {
+		let errfunc = push_traceback_handler(l);
+		lua_rawgeti(l, LUA_REGISTRYINDEX, ENTRY_REF as lua_Integer);
+		if lua_pcall(l, 0, 0, errfunc) != LUA_OK {
+			print_lua_error(l);
+			lua_pop(l, 1);
+			lua_remove(l, errfunc);
+			trap();
+		}
+		lua_remove(l, errfunc);
+		lua_gc(l, LUA_GCSTEP, 2);
+	}
+}
+
+struct Bot;
 
 impl Guest for Bot {
 	fn tick() {
 		unsafe {
 			let l = get_or_init_lua();
-
-			// 1. Imperative `run()` coroutine (supports both `coroutine.yield()` and `magnetar.sleep()`)
-			lua_getglobal(l, c"run".as_ptr());
-			let has_run = lua_isfunction(l, -1) != 0;
-			lua_pop(l, 1);
-
-			if has_run {
-				if RUN_THREAD.is_null() {
-					let co = lua_newthread(l);
-					if co.is_null() {
-						eprintln!("Luamagnetar runtime: failed to create Lua thread (out of memory)");
-						trap();
-					}
-					lua_setglobal(l, c"__magnetar_run_co".as_ptr()); // anchor in global so GC never collects it
-					lua_getglobal(co, c"run".as_ptr());
-					RUN_THREAD = co;
-				}
-
-				let mut nres: c_int = 0;
-				let status = lua_resume(RUN_THREAD, l, 0, &mut nres);
-
-				if status == LUA_YIELD {
-					if nres > 0 {
-						lua_pop(RUN_THREAD, nres);
-					}
-					lua_gc(l, LUA_GCSTEP, 2);
-					return;
-				} else if status == LUA_OK {
-					if nres > 0 {
-						lua_pop(RUN_THREAD, nres);
-					}
-					RUN_THREAD = core::ptr::null_mut();
-					lua_pushnil(l);
-					lua_setglobal(l, c"__magnetar_run_co".as_ptr());
-					lua_gc(l, LUA_GCSTEP, 2);
-					return;
-				} else {
-					report_lua_error(l, RUN_THREAD);
-					RUN_THREAD = core::ptr::null_mut();
-					lua_pushnil(l);
-					lua_setglobal(l, c"__magnetar_run_co".as_ptr());
-					trap();
-				}
+			match ENTRY_MODE {
+				EntryMode::Run => run_tick(l),
+				EntryMode::Tick => tick_callback(l),
+				EntryMode::None => {}
 			}
-
-			// 2. Per-frame `tick()` callback
-			let errfunc = push_traceback_handler(l);
-			lua_getglobal(l, c"tick".as_ptr());
-			if lua_isfunction(l, -1) != 0 {
-				if lua_pcall(l, 0, 0, errfunc) != LUA_OK {
-					print_lua_error(l);
-					lua_pop(l, 1);
-					lua_remove(l, errfunc);
-					trap();
-				}
-			} else {
-				lua_pop(l, 1);
-			}
-			lua_remove(l, errfunc);
-
-			lua_gc(l, LUA_GCSTEP, 2);
 		}
 	}
 }
