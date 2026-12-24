@@ -8,7 +8,7 @@ use mlua_sys::*;
 use luamagnetar_shared::{BUNDLE_CAPACITY, BUNDLE_MAGIC};
 
 wit_bindgen::generate!({
-	path: "../../../magnetar-cli/bot.wit",
+	path: "../../bot.wit",
 	world: "bot",
 });
 

@@ -21,6 +21,7 @@ Commands:
 - [./lua-wasm32-wasip3/](./lua-wasm32-wasip3/) - Built from a modified version of Lua's Makefile. (I really should put this into a GH repo...)  
 - [./build.bat](./build.bat) - Just a little helper to build all the 3 separate crates.  
 - [./crates/wit_lua_gen/](./crates/wit_lua_gen/) - Parses the bot WIT to generate the Rust-to-Lua bindings and LuaLS types.  
+- [./bot.wit](./bot.wit) - Vendored copy of the Magnetar bot WIT contract; runtime and CLI bindings and LuaLS types are generated from this file.  
 - [./libsetjmp.a](./libsetjmp.a) - Copied from wasi-sdk sysroot.  
 
 

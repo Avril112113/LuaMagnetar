@@ -11,7 +11,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok_or_else(|| io::Error::other("cli crate should live under crates/"))?;
     let out_dir = PathBuf::from(env::var("OUT_DIR")?);
 
-    let wit_file = root_dir.join("../magnetar-cli/bot.wit");
+    let wit_file = root_dir.join("bot.wit");
     println!("cargo:rerun-if-changed={}", wit_file.display());
 
     let generated = luamagnetar_wit_lua::generate(&wit_file, "bot").map_err(io::Error::other)?;

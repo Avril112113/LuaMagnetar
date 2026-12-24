@@ -20,7 +20,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rustc-link-lib=static=lua");
     println!("cargo:rustc-link-lib=static=setjmp");
 
-    let wit_file = root_dir.join("../magnetar-cli/bot.wit");
+    let wit_file = root_dir.join("bot.wit");
     let bridge_out = out_dir.join("wit_lua_bridge.rs");
     println!("cargo:rerun-if-changed={}", wit_file.display());
 

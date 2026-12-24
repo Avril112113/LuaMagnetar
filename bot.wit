@@ -1,0 +1,173 @@
+package magnetar:bot;
+
+interface io {
+    enum craft-type {
+        ship,
+        missile,
+    }
+
+    enum contact-type {
+        ship,
+        missile,
+        jammer,
+        asteroid,
+        invalid,
+    }
+
+    enum signal-quality {
+        faint,
+        fair,
+        strong,
+        clear,
+        invalid,
+    }
+
+    record position {
+        /// World x coordinate of the craft's center, in world units.
+        x: f64,
+        /// World y coordinate of the craft's center, in world units.
+        y: f64,
+    }
+
+    record velocity {
+        /// Velocity along world x, in units per second.
+        x: f32,
+        /// Velocity along world y, in units per second.
+        y: f32,
+    }
+
+    record motion {
+        position: position,
+        velocity: velocity,
+        /// Nose heading in radians counterclockwise from world +X.
+        heading: f64,
+        /// Signed angular velocity in radians per second, positive counterclockwise.
+        angular-velocity: f32,
+    }
+
+    /// Returns the type of craft running this instance.
+    get-type: func() -> craft-type;
+
+    /// Sets a thruster's power as a percentage. Invalid IDs and percentages are ignored.
+    set-thrust: func(id: u8, value: f32);
+
+    /// Sets reaction wheel torque as a signed percentage. Positive values apply counterclockwise
+    /// torque. Invalid IDs and percentages are ignored.
+    set-torque: func(id: u8, value: f32);
+
+    /// Sets a turret's target angle in ship-local radians. Angles wrap modulo one turn.
+    /// Invalid IDs and non-finite angles are ignored.
+    set-turret-angle: func(id: u8, angle: f32);
+
+    /// Sets the lifetime of new shells fired by this gun, counting the firing tick.
+    /// Zero restores the scene default. Calls with invalid values, unknown IDs or missile
+    /// launcher IDs are ignored.
+    set-shell-ttl: func(id: u8, ticks: u32);
+
+    /// Returns the turret's angle in ship-local radians at the start of the tick,
+    /// or zero for an invalid ID.
+    get-turret-angle: func(id: u8) -> f32;
+
+    /// Requests one shot this tick. The call is ignored if the ID is invalid or the turret
+    /// is reloading or out of ammo.
+    fire-turret: func(id: u8);
+
+    /// Returns true if the turret has ammo and has finished reloading at the start of the tick.
+    /// Returns false for an invalid ID.
+    is-turret-ready: func(id: u8) -> bool;
+
+    /// Returns the number of shots remaining at the start of the tick.
+    /// Returns -1 for unlimited ammo and 0 for an empty turret or an invalid ID.
+    get-turret-ammo: func(id: u8) -> s32;
+
+    /// Returns the craft's motion at the start of the tick. The snapshot stays fixed throughout the tick.
+    get-motion: func() -> motion;
+
+    /// Requests a scan this tick. Contacts are available on the next tick.
+    /// Invalid angles and widths are ignored.
+    scan-radar: func(angle: f32, width: f32);
+
+    /// Requests jamming this tick. The call is ignored if the angle or width is invalid
+    /// or the craft has no jammer.
+    jam-radar: func(angle: f32, width: f32);
+    /// Returns true if the craft has a jammer.
+    can-jam: func() -> bool;
+
+    /// Sends one 64-bit payload to your other craft within the beam.
+    /// Invalid angles and widths are ignored.
+    send-radar: func(angle: f32, width: f32, payload: u64);
+
+    /// Returns the number of messages received during the previous tick.
+    received-message-count: func() -> s32;
+    /// Returns the message at the given index, or zero for an invalid index.
+    /// Messages are ordered strongest first.
+    received-message: func(index: s32) -> u64;
+
+    /// Returns the number of radar contacts from the previous tick. Contacts are ordered strongest first.
+    radar-contact-count: func() -> s32;
+    /// Returns the contact type, or invalid for an out-of-range index.
+    radar-contact-type: func(index: s32) -> contact-type;
+    /// Returns the rounded distance in world units. Asteroid contacts measure to the surface.
+    /// Returns zero for an invalid index.
+    radar-contact-distance: func(index: s32) -> f64;
+    /// Returns the signal quality, or invalid for an out-of-range index.
+    radar-contact-quality: func(index: s32) -> signal-quality;
+
+    /// Returns true in local play and false in the Arena and during validation.
+    /// Check this before formatting expensive debug strings. The drawing limit and viewer
+    /// visibility settings do not affect the result.
+    debug-enabled: func() -> bool;
+
+    /// Draws a circle at a world-space position in the local viewer and replay.
+    /// Zoom and viewer settings determine its radius. Color uses the low 24 bits as 0xRRGGBB.
+    /// Duration counts bot ticks starting with the current frame. Zero lasts until the session ends.
+    /// Non-finite positions are ignored. The Arena discards calls to this function.
+    debug-draw: func(x: f64, y: f64, duration: u32, color: u32);
+
+    /// Draws a line between two world-space points in the local replay. Color is packed as
+    /// 0xRRGGBB and the high byte is ignored. Duration counts bot ticks starting at the frame
+    /// that records the draw. Zero lasts until the session ends.
+    /// Non-finite coordinates are ignored. The Arena discards calls to this function.
+    debug-line: func(start-x: f64, start-y: f64, end-x: f64, end-y: f64, duration: u32, color: u32);
+
+    /// Draws text at a world-space position in the local viewer and replay.
+    /// Labels fade to points at distant zoom by default. Hover over a point to read its label.
+    /// Color uses the low 24 bits as 0xRRGGBB. Duration counts bot ticks starting with the
+    /// current frame. Zero lasts until the session ends.
+    /// Non-finite positions are ignored. The Arena discards calls to this function.
+    debug-text: func(x: f64, y: f64, text: string, duration: u32, color: u32);
+
+    /// Draws text that follows this craft in the local viewer and replay. Offsets from the
+    /// craft's center use world units and stay aligned with the world axes as the craft turns.
+    /// Duration counts bot ticks starting with the current frame. Zero lasts for the rest
+    /// of the craft's lifetime. The label disappears when the craft is destroyed.
+    /// Color uses the low 24 bits as 0xRRGGBB. Non-finite offsets are ignored.
+    /// The Arena discards calls to this function.
+    debug-text-relative: func(dx: f64, dy: f64, text: string, duration: u32, color: u32);
+
+    /// Submits this tick's outputs and resumes immediately after this call on the next tick
+    /// with fresh inputs. The call stack and local variables are preserved.
+    /// Calling sleep during Wasm startup traps.
+    sleep: func();
+}
+
+/// Default bot contract. Return from tick or call sleep to advance one tick.
+world bot {
+    import io;
+    /// Runs one craft's bot. Returning submits its outputs and starts a new call on the next tick.
+    /// Calling sleep resumes the same call on the next tick.
+    export tick: func();
+}
+
+interface tick-wait {
+    /// Submits this tick's outputs and resumes when the next tick's inputs are ready.
+    next-tick: async func();
+}
+
+/// Alternative for toolchains that need an asynchronous component entry point.
+world bot-async {
+    import io;
+    import tick-wait;
+    /// Runs one craft's bot. Awaiting next-tick submits outputs and resumes with fresh inputs.
+    export run: async func();
+}
