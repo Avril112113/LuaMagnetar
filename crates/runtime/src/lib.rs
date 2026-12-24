@@ -174,22 +174,69 @@ fn trap() -> ! {
 	}
 }
 
+/// Protected-call error handler: returns the error message with a traceback.
+unsafe extern "C-unwind" fn lua_error_handler(L: *mut lua_State) -> c_int {
+	unsafe {
+		let mut msg_len = 0usize;
+		let msg = lua_tolstring(L, 1, &mut msg_len);
+		if msg.is_null() {
+			// Non-string error objects are described by type instead of passing
+			// a null pointer to the formatter.
+			let type_name = luaL_typename(L, 1);
+			if type_name.is_null() {
+				luaL_traceback(L, L, c"(error object is not a string)".as_ptr(), 1);
+			} else {
+				lua_pushfstring(L, c"(error object is a %s value)".as_ptr(), type_name);
+				let fallback = lua_tostring(L, -1);
+				if fallback.is_null() {
+					luaL_traceback(L, L, c"(error object is not a string)".as_ptr(), 1);
+				} else {
+					luaL_traceback(L, L, fallback, 1);
+				}
+			}
+		} else {
+			luaL_traceback(L, L, msg, 1);
+		}
+		1
+	}
+}
+
 unsafe fn push_traceback_handler(l: *mut lua_State) -> c_int {
 	unsafe {
-		lua_getglobal(l, c"debug".as_ptr());
-		lua_getfield(l, -1, c"traceback".as_ptr());
-		lua_remove(l, -2);
+		lua_pushcfunction(l, lua_error_handler);
 		lua_gettop(l)
 	}
 }
 
 unsafe fn print_lua_error(l: *mut lua_State) {
 	unsafe {
-		let err = lua_tostring(l, -1);
+		let mut len = 0usize;
+		let err = lua_tolstring(l, -1, &mut len);
 		if err.is_null() {
-			eprintln!("(error object is not a string)");
+			let type_name = luaL_typename(l, -1);
+			if type_name.is_null() {
+				eprintln!("(error object is not a string)");
+			} else {
+				let type_name = core::ffi::CStr::from_ptr(type_name).to_string_lossy();
+				eprintln!("(error object is not a string, got {type_name})");
+			}
 		} else {
-			eprintln!("{}", core::ffi::CStr::from_ptr(err).to_string_lossy());
+			let bytes = core::slice::from_raw_parts(err as *const u8, len);
+			eprintln!("{}", String::from_utf8_lossy(bytes));
+		}
+	}
+}
+
+/// Prints an error object from `err_state` and a traceback generated from it,
+/// without letting traceback generation hide the original error.
+unsafe fn report_lua_error(l: *mut lua_State, err_state: *mut lua_State) {
+	unsafe {
+		print_lua_error(err_state);
+		let top = lua_gettop(l);
+		luaL_traceback(l, err_state, core::ptr::null(), 0);
+		if lua_gettop(l) == top + 1 {
+			print_lua_error(l);
+			lua_pop(l, 1);
 		}
 	}
 }
@@ -233,6 +280,8 @@ unsafe fn get_or_init_lua() -> *mut lua_State {
 		if lua_pcall(l, 1, 0, errfunc) != LUA_OK {
 			print_lua_error(l);
 			lua_pop(l, 1);
+			lua_remove(l, errfunc);
+			trap();
 		}
 		lua_remove(l, errfunc);
 
@@ -285,19 +334,11 @@ impl Guest for Bot {
 					lua_gc(l, LUA_GCSTEP, 2);
 					return;
 				} else {
-					let msg = lua_tostring(RUN_THREAD, -1);
-					if msg.is_null() {
-						print_lua_error(RUN_THREAD);
-					} else {
-						luaL_traceback(l, RUN_THREAD, msg, 0);
-						print_lua_error(l);
-						lua_pop(l, 1);
-					}
+					report_lua_error(l, RUN_THREAD);
 					RUN_THREAD = core::ptr::null_mut();
 					lua_pushnil(l);
 					lua_setglobal(l, c"__magnetar_run_co".as_ptr());
-					lua_gc(l, LUA_GCSTEP, 2);
-					return;
+					trap();
 				}
 			}
 
@@ -308,6 +349,8 @@ impl Guest for Bot {
 				if lua_pcall(l, 0, 0, errfunc) != LUA_OK {
 					print_lua_error(l);
 					lua_pop(l, 1);
+					lua_remove(l, errfunc);
+					trap();
 				}
 			} else {
 				lua_pop(l, 1);
