@@ -1,4 +1,4 @@
-# Generated CMake package for Lua (wasm32-wasip3)
+# Generated CMake package for Lua 5.5.1 (wasm32-wasip3)
 if(NOT TARGET Lua::Lua)
   add_library(Lua::Lua STATIC IMPORTED)
 

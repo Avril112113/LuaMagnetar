@@ -18,7 +18,7 @@ Commands:
 - [./crates/runtime/](./crates/runtime/) - The Lua executor, the CLI embeds the compiled lua byte code directly into the WASM binary this produces.  
 - [./crates/compiler/](./crates/compiler/) - Used by the CLI to pre-compile the Lua bytecode for faster startup.  
 - [./crates/shared/](./crates/shared/) - A few shared config values, notably `BUNDLE_CAPACITY`.  
-- [./lua-wasm32-wasip3/](./lua-wasm32-wasip3/) - Built from a modified version of Lua's Makefile. (I really should put this into a GH repo...)  
+- [./lua-wasm32-wasip3/](./lua-wasm32-wasip3/) - Built from https://github.com/Avril112113/lua_wasm_wasi_sdk_build  
 - [./build.bat](./build.bat) - Just a little helper to build all the 3 separate crates.  
 - [./crates/wit_lua_gen/](./crates/wit_lua_gen/) - Parses the bot WIT to generate the Rust-to-Lua bindings and LuaLS types.  
 - [./bot.wit](./bot.wit) - Vendored copy of the Magnetar bot WIT contract. Runtime/CLI bindings and LuaLS types are generated from this file; `init` and `types` write `library/magnetar_io.lua`.  
