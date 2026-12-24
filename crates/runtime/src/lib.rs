@@ -241,6 +241,7 @@ unsafe extern "C-unwind" fn load_bundled(L: *mut lua_State) -> c_int {
 
 static mut LUA_STATE: *mut lua_State = core::ptr::null_mut();
 static STARTUP_COMPLETE: AtomicBool = AtomicBool::new(false);
+static DEBUG_ENABLED: AtomicBool = AtomicBool::new(false);
 
 /// Guards the host `Bot.sleep` import during startup, where it would trap.
 unsafe extern "C-unwind" fn l_Bot_sleep_guarded(L: *mut lua_State) -> c_int {
@@ -249,6 +250,95 @@ unsafe extern "C-unwind" fn l_Bot_sleep_guarded(L: *mut lua_State) -> c_int {
 			return luaL_error(L, c"cannot call Bot.sleep() during startup".as_ptr());
 		}
 		l_Bot_sleep(L)
+	}
+}
+
+unsafe extern "C-unwind" fn l_Bot_debug_enabled_cached(L: *mut lua_State) -> c_int {
+	unsafe {
+		lua_pushboolean(L, DEBUG_ENABLED.load(Ordering::Relaxed) as c_int);
+		1
+	}
+}
+
+unsafe extern "C-unwind" fn l_Bot_debug_draw_gated(L: *mut lua_State) -> c_int {
+	unsafe {
+		if !DEBUG_ENABLED.load(Ordering::Relaxed) {
+			return 0;
+		}
+		l_Bot_debug_draw(L)
+	}
+}
+
+unsafe extern "C-unwind" fn l_Bot_debug_line_gated(L: *mut lua_State) -> c_int {
+	unsafe {
+		if !DEBUG_ENABLED.load(Ordering::Relaxed) {
+			return 0;
+		}
+		l_Bot_debug_line(L)
+	}
+}
+
+unsafe extern "C-unwind" fn l_Bot_debug_text_gated(L: *mut lua_State) -> c_int {
+	unsafe {
+		if !DEBUG_ENABLED.load(Ordering::Relaxed) {
+			return 0;
+		}
+		l_Bot_debug_text(L)
+	}
+}
+
+unsafe extern "C-unwind" fn l_Bot_debug_text_relative_gated(L: *mut lua_State) -> c_int {
+	unsafe {
+		if !DEBUG_ENABLED.load(Ordering::Relaxed) {
+			return 0;
+		}
+		l_Bot_debug_text_relative(L)
+	}
+}
+
+/// Forwards `print` to the original Lua implementation only when debugging is
+/// enabled; Arena runs discard stdout anyway.
+unsafe extern "C-unwind" fn l_print_gated(L: *mut lua_State) -> c_int {
+	unsafe {
+		if !DEBUG_ENABLED.load(Ordering::Relaxed) {
+			return 0;
+		}
+		let nargs = lua_gettop(L);
+		lua_pushvalue(L, lua_upvalueindex(1));
+		lua_insert(L, 1);
+		lua_call(L, nargs, 0);
+		0
+	}
+}
+
+/// Replaces selected generated bindings and `print` with runtime wrappers.
+unsafe fn install_runtime_overrides(l: *mut lua_State) {
+	unsafe {
+		lua_getglobal(l, c"Bot".as_ptr());
+
+		lua_pushcfunction(l, l_Bot_sleep_guarded);
+		lua_setfield(l, -2, c"sleep".as_ptr());
+
+		lua_pushcfunction(l, l_Bot_debug_enabled_cached);
+		lua_setfield(l, -2, c"debug_enabled".as_ptr());
+
+		lua_pushcfunction(l, l_Bot_debug_draw_gated);
+		lua_setfield(l, -2, c"debug_draw".as_ptr());
+
+		lua_pushcfunction(l, l_Bot_debug_line_gated);
+		lua_setfield(l, -2, c"debug_line".as_ptr());
+
+		lua_pushcfunction(l, l_Bot_debug_text_gated);
+		lua_setfield(l, -2, c"debug_text".as_ptr());
+
+		lua_pushcfunction(l, l_Bot_debug_text_relative_gated);
+		lua_setfield(l, -2, c"debug_text_relative".as_ptr());
+
+		lua_pop(l, 1);
+
+		lua_getglobal(l, c"print".as_ptr());
+		lua_pushcclosure(l, l_print_gated, 1);
+		lua_setglobal(l, c"print".as_ptr());
 	}
 }
 
@@ -361,11 +451,12 @@ unsafe fn get_or_init_lua() -> *mut lua_State {
 		// lua_pushcfunction(l, lua_print);
 		// lua_setglobal(l, c"print".as_ptr());
 
+		DEBUG_ENABLED.store(
+			crate::magnetar::bot::io::debug_enabled(),
+			Ordering::Release,
+		);
 		register_Bot(l);
-		lua_getglobal(l, c"Bot".as_ptr());
-		lua_pushcfunction(l, l_Bot_sleep_guarded);
-		lua_setfield(l, -2, c"sleep".as_ptr());
-		lua_pop(l, 1);
+		install_runtime_overrides(l);
 
 		if !register_bundled_modules(l) {
 			eprintln!("Luamagnetar runtime: corrupt or truncated Lua bundle");
