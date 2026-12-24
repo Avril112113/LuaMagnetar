@@ -1,6 +1,7 @@
 use clap::{Parser, Subcommand};
 use luamagnetar_shared::{BUNDLE_CAPACITY, BUNDLE_MAGIC};
 use notify::{Event, RecursiveMode, Watcher};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -298,11 +299,14 @@ fn print_info(wasm_file: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn restart_child(child: &mut Option<std::process::Child>, cmd: &[String]) {
+fn stop_child(child: &mut Option<std::process::Child>) {
     if let Some(mut prev) = child.take() {
         let _ = prev.kill();
         let _ = prev.wait();
     }
+}
+
+fn start_child(child: &mut Option<std::process::Child>, cmd: &[String]) {
     let Some((prog, args)) = cmd.split_first() else {
         return;
     };
@@ -334,15 +338,16 @@ fn watch_bot(lua_dir: &Path, out_wasm: &Path, strip: bool, cmd: &[String]) -> Re
     let mut compiler = BytecodeCompiler::new()?;
     let mut child: Option<std::process::Child> = None;
 
-    match pack_bot(&mut compiler, lua_dir, out_wasm, strip) {
-        Ok(used) => {
+    match build_bot(&mut compiler, lua_dir, strip) {
+        Ok((wasm, used)) => {
+            write_file_atomic(out_wasm, &wasm)?;
             println!(
                 "[watch] Built {} [{}] — watching {} (Ctrl+C to stop)...",
                 out_wasm.display(),
                 format_usage(used),
                 lua_dir.display()
             );
-            restart_child(&mut child, cmd);
+            start_child(&mut child, cmd);
         }
         Err(e) => eprintln!("[watch] Build failed: {e}"),
     }
@@ -369,16 +374,31 @@ fn watch_bot(lua_dir: &Path, out_wasm: &Path, strip: bool, cmd: &[String]) -> Re
         thread::sleep(Duration::from_millis(150));
         while rx.try_recv().is_ok() {}
 
-        match pack_bot(&mut compiler, lua_dir, out_wasm, strip) {
-            Ok(used) => {
+        match build_bot(&mut compiler, lua_dir, strip) {
+            Ok((wasm, used)) => {
+                stop_child(&mut child);
+                if let Err(e) = write_file_atomic(out_wasm, &wasm) {
+                    eprintln!("[watch] Failed to write {}: {e}", out_wasm.display());
+                    continue;
+                }
                 println!(
                     "[watch] Rebuilt {} [{}]",
                     out_wasm.display(),
                     format_usage(used)
                 );
-                restart_child(&mut child, cmd);
+                start_child(&mut child, cmd);
             }
-            Err(e) => eprintln!("[watch] Build error: {e}"),
+            Err(e) => {
+                eprintln!("[watch] Build error: {e}");
+                if child.is_some() {
+                    eprintln!(
+                        "[watch] Previous bot process is still running; {} was not updated",
+                        out_wasm.display()
+                    );
+                } else {
+                    eprintln!("[watch] {} was not updated", out_wasm.display());
+                }
+            }
         }
     }
 
@@ -391,12 +411,43 @@ fn pack_bot(
     out_wasm: &Path,
     strip: bool,
 ) -> Result<usize, String> {
+    let (wasm, used) = build_bot(compiler, lua_dir, strip)?;
+    write_file_atomic(out_wasm, &wasm)?;
+    Ok(used)
+}
+
+fn build_bot(
+    compiler: &mut BytecodeCompiler,
+    lua_dir: &Path,
+    strip: bool,
+) -> Result<(Vec<u8>, usize), String> {
     if !lua_dir.is_dir() {
         return Err(format!("Directory not found: {}", lua_dir.display()));
     }
     let mut files = Vec::new();
     collect_lua_files(compiler, lua_dir, lua_dir, strip, &mut files)?;
-    files.sort_by(|a, b| a.0.cmp(&b.0));
+    files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut sources_by_module: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (mod_name, chunk_name, _) in &files {
+        let rel = chunk_name.strip_prefix('@').unwrap_or(chunk_name);
+        sources_by_module
+            .entry(mod_name.as_str())
+            .or_default()
+            .push(rel);
+    }
+    let duplicates: Vec<_> = sources_by_module
+        .into_iter()
+        .filter(|(_, sources)| sources.len() > 1)
+        .collect();
+    if !duplicates.is_empty() {
+        let mut msg = String::from("Duplicate Lua module names:");
+        for (mod_name, sources) in duplicates {
+            msg.push_str(&format!("\n  {mod_name}: {}", sources.join(", ")));
+        }
+        return Err(msg);
+    }
+
     if !files.iter().any(|(name, _, _)| name == "main") {
         return Err(format!(
             "Missing entrypoint: {}/main.lua",
@@ -432,12 +483,36 @@ fn pack_bot(
         .ok_or("Missing bundle slot")?;
     wasm[offset + 16..offset + 20].copy_from_slice(&(payload.len() as u32).to_le_bytes());
     wasm[offset + 20..offset + 20 + payload.len()].copy_from_slice(&payload);
+    Ok((wasm, payload.len()))
+}
 
-    if let Some(p) = out_wasm.parent().filter(|p| !p.as_os_str().is_empty()) {
-        let _ = fs::create_dir_all(p);
+fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if parent != Path::new(".") {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create {}: {e}", parent.display()))?;
     }
-    fs::write(out_wasm, wasm).map_err(|e| e.to_string())?;
-    Ok(payload.len())
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| format!("Invalid output path: {}", path.display()))?
+        .to_string_lossy();
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{stamp}", std::process::id()));
+    if let Err(e) = fs::write(&tmp_path, bytes) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("Failed to write {}: {e}", tmp_path.display()));
+    }
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("Failed to replace {}: {e}", path.display()));
+    }
+    Ok(())
 }
 
 fn collect_lua_files(
@@ -465,7 +540,8 @@ fn collect_lua_files(
             let mod_name = base.strip_suffix(".init").unwrap_or(&base).to_string();
             let chunk_name = format!("@{rel}");
             let src = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-            let bytecode = compiler.compile(&src, &chunk_name, strip)?;
+            let src = src.strip_prefix('\u{feff}').unwrap_or(&src);
+            let bytecode = compiler.compile(src, &chunk_name, strip)?;
             out.push((mod_name, chunk_name, bytecode));
         }
     }
