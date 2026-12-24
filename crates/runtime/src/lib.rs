@@ -28,43 +28,119 @@ static mut LUA_BUNDLE: BundleStorage = BundleStorage {
 	data: [0u8; BUNDLE_CAPACITY],
 };
 
-unsafe fn bundle_slice() -> &'static [u8] {
+const BUNDLE_STRIPPED_FLAG: u32 = 0x8000_0000;
+const BUNDLE_MODULE_COUNT_MASK: u32 = !BUNDLE_STRIPPED_FLAG;
+const BUNDLE_ENTRY_HEADER_LEN: usize = 12; // nlen, clen and dlen fields
+
+unsafe fn bundle_slice() -> Option<&'static [u8]> {
 	let len = unsafe { core::ptr::read_volatile(&raw const LUA_BUNDLE.payload_len) } as usize;
-	if len == 0 || len > BUNDLE_CAPACITY {
-		return &[];
+	if len == 0 {
+		return Some(&[]);
 	}
-	unsafe { &(&raw const LUA_BUNDLE.data).as_ref().unwrap()[..len] }
+	if len > BUNDLE_CAPACITY {
+		return None;
+	}
+	Some(unsafe { &(&raw const LUA_BUNDLE.data).as_ref().unwrap()[..len] })
 }
 
-fn read_u32(buf: &[u8], pos: &mut usize) -> Option<usize> {
-	let bytes: [u8; 4] = buf.get(*pos..*pos + 4)?.try_into().ok()?;
-	*pos += 4;
-	Some(u32::from_le_bytes(bytes) as usize)
+fn read_u32(buf: &[u8], pos: &mut usize) -> Option<u32> {
+	let end = pos.checked_add(4)?;
+	let bytes: [u8; 4] = buf.get(*pos..end)?.try_into().ok()?;
+	*pos = end;
+	Some(u32::from_le_bytes(bytes))
 }
 
-unsafe fn register_bundled_modules(l: *mut lua_State) {
-	let buf = unsafe { bundle_slice() };
+fn read_bytes<'a>(buf: &'a [u8], pos: &mut usize, len: usize) -> Option<&'a [u8]> {
+	let end = pos.checked_add(len)?;
+	let bytes = buf.get(*pos..end)?;
+	*pos = end;
+	Some(bytes)
+}
+
+struct BundleEntry<'a> {
+	name: &'a [u8],
+	chunk_name: &'a [u8],
+	code: &'a [u8],
+}
+
+fn parse_bundle_header(buf: &[u8]) -> Option<(usize, usize)> {
 	let mut pos = 0;
-	let Some(raw_count) = read_u32(buf, &mut pos) else { return };
-	let count = raw_count & 0x7FFF_FFFF;
+	let raw_count = read_u32(buf, &mut pos)?;
+	// The top bit is the stripped-debug-info flag; the rest is the module count.
+	let count = (raw_count & BUNDLE_MODULE_COUNT_MASK) as usize;
+	let remaining = buf.len().checked_sub(pos)?;
+	if count > remaining / BUNDLE_ENTRY_HEADER_LEN {
+		return None;
+	}
+	Some((pos, count))
+}
+
+fn parse_bundle_entry<'a>(buf: &'a [u8], pos: &mut usize) -> Option<BundleEntry<'a>> {
+	let nlen = read_u32(buf, pos)? as usize;
+	let name = read_bytes(buf, pos, nlen)?;
+	if name.contains(&0) {
+		return None;
+	}
+
+	let clen = read_u32(buf, pos)? as usize;
+	let chunk_name = read_bytes(buf, pos, clen)?;
+	// luaL_loadbufferx consumes the chunk name as a NUL-terminated C string.
+	if chunk_name.last() != Some(&0) {
+		return None;
+	}
+
+	let dlen = read_u32(buf, pos)? as usize;
+	let code = read_bytes(buf, pos, dlen)?;
+
+	Some(BundleEntry {
+		name,
+		chunk_name,
+		code,
+	})
+}
+
+fn validate_bundle(buf: &[u8]) -> Option<()> {
+	let (mut pos, count) = parse_bundle_header(buf)?;
+	for _ in 0..count {
+		parse_bundle_entry(buf, &mut pos)?;
+	}
+	if pos == buf.len() {
+		Some(())
+	} else {
+		None
+	}
+}
+
+/// Registers module loaders for the embedded bundle. Returns `false` when the
+/// bundle is malformed or truncated.
+unsafe fn register_bundled_modules(l: *mut lua_State) -> bool {
+	let Some(buf) = (unsafe { bundle_slice() }) else {
+		return false;
+	};
+	if buf.is_empty() {
+		return true;
+	}
+	if validate_bundle(buf).is_none() {
+		return false;
+	}
+	let Some((mut pos, count)) = parse_bundle_header(buf) else {
+		return false;
+	};
 
 	unsafe {
 		lua_getglobal(l, c"package".as_ptr());
 
 		lua_getfield(l, -1, c"preload".as_ptr());
 		for _ in 0..count {
-			let Some(nlen) = read_u32(buf, &mut pos) else { break };
-			let Some(name_bytes) = buf.get(pos..pos + nlen) else { break };
-			pos += nlen;
+			let Some(entry) = parse_bundle_entry(buf, &mut pos) else {
+				return false;
+			};
 
-			let Some(clen) = read_u32(buf, &mut pos) else { break };
-			pos += clen;
-
-			let Some(dlen) = read_u32(buf, &mut pos) else { break };
-			pos += dlen;
-
-			let mut cname = Vec::with_capacity(nlen + 1);
-			cname.extend_from_slice(name_bytes);
+			let Some(cap) = entry.name.len().checked_add(1) else {
+				return false;
+			};
+			let mut cname = Vec::with_capacity(cap);
+			cname.extend_from_slice(entry.name);
 			cname.push(0);
 
 			lua_pushcfunction(l, load_bundled);
@@ -87,6 +163,7 @@ unsafe fn register_bundled_modules(l: *mut lua_State) {
 
 		lua_pop(l, 1);
 	}
+	true
 }
 
 unsafe extern "C-unwind" fn load_bundled(L: *mut lua_State) -> c_int {
@@ -98,35 +175,36 @@ unsafe extern "C-unwind" fn load_bundled(L: *mut lua_State) -> c_int {
 		}
 		let req_name = core::slice::from_raw_parts(name_ptr as *const u8, req_len);
 
-		let buf = bundle_slice();
-		let mut pos = 0;
-		let Some(raw_count) = read_u32(buf, &mut pos) else {
+		let Some(buf) = (unsafe { bundle_slice() }) else {
 			return luaL_error(L, c"corrupt lua bundle".as_ptr());
 		};
-		let count = raw_count & 0x7FFF_FFFF;
+		if buf.is_empty() || validate_bundle(buf).is_none() {
+			return luaL_error(L, c"corrupt lua bundle".as_ptr());
+		}
+		let Some((mut pos, count)) = parse_bundle_header(buf) else {
+			return luaL_error(L, c"corrupt lua bundle".as_ptr());
+		};
 
 		for _ in 0..count {
-			let Some(nlen) = read_u32(buf, &mut pos) else { break };
-			let Some(name_bytes) = buf.get(pos..pos + nlen) else { break };
-			pos += nlen;
+			let Some(entry) = parse_bundle_entry(buf, &mut pos) else {
+				return luaL_error(L, c"corrupt lua bundle".as_ptr());
+			};
 
-			let Some(clen) = read_u32(buf, &mut pos) else { break };
-			let Some(chunk_bytes) = buf.get(pos..pos + clen) else { break };
-			pos += clen;
-
-			let Some(dlen) = read_u32(buf, &mut pos) else { break };
-			let Some(code) = buf.get(pos..pos + dlen) else { break };
-			pos += dlen;
-
-			if name_bytes == req_name {
-				if luaL_loadbuffer(
+			if entry.name == req_name {
+				if luaL_loadbufferx(
 					L,
-					code.as_ptr() as *const c_char,
-					code.len(),
-					chunk_bytes.as_ptr() as *const c_char,
+					entry.code.as_ptr() as *const c_char,
+					entry.code.len(),
+					entry.chunk_name.as_ptr() as *const c_char,
+					c"b".as_ptr(),
 				) != LUA_OK
 				{
-					return luaL_error(L, c"%s".as_ptr(), lua_tostring(L, -1));
+					let mut err_len = 0usize;
+					let err = lua_tolstring(L, -1, &mut err_len);
+					if err.is_null() {
+						return luaL_error(L, c"failed to load bundled module".as_ptr());
+					}
+					return luaL_error(L, c"%s".as_ptr(), err);
 				}
 				lua_call(L, 0, 1);
 				return 1;
@@ -272,7 +350,10 @@ unsafe fn get_or_init_lua() -> *mut lua_State {
 		// lua_setglobal(l, c"print".as_ptr());
 
 		register_Bot(l);
-		register_bundled_modules(l);
+		if !register_bundled_modules(l) {
+			eprintln!("Luamagnetar runtime: corrupt or truncated Lua bundle");
+			trap();
+		}
 
 		let errfunc = push_traceback_handler(l);
 		lua_getglobal(l, c"require".as_ptr());
