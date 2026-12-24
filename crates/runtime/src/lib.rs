@@ -434,6 +434,13 @@ unsafe fn get_or_init_lua() -> *mut lua_State {
 			eprintln!("Luamagnetar runtime: failed to allocate Lua state (out of memory)");
 			trap();
 		}
+
+		// Lua 5.5 defaults to incremental GC, which automatic allocation step
+		// triggers make cheaper than generational mode for table-heavy bots
+		// (generational write barriers added ~33% fuel on a churn benchmark).
+		// A coarser 128 KB step (default 5.6 KB) performs fewer GC steps and
+		// cuts lua_test_bot fuel ~7% with no peak-heap growth in churn tests.
+		lua_gc(l, LUA_GCPARAM, LUA_GCPSTEPSIZE, 131072);
 		for (name, func) in [
 			(c"_G", luaopen_base as lua_CFunction),
 			(c"package", luaopen_package),
@@ -543,7 +550,6 @@ unsafe fn run_tick(l: *mut lua_State) {
 			if nres > 0 {
 				lua_pop(co, nres);
 			}
-			lua_gc(l, LUA_GCSTEP, 2);
 		} else if status == LUA_OK {
 			if nres > 0 {
 				lua_pop(co, nres);
@@ -552,7 +558,6 @@ unsafe fn run_tick(l: *mut lua_State) {
 				report_lua_error(l, co);
 				trap();
 			}
-			lua_gc(l, LUA_GCSTEP, 2);
 		} else {
 			report_lua_error(l, co);
 			trap();
@@ -571,7 +576,6 @@ unsafe fn tick_callback(l: *mut lua_State) {
 			trap();
 		}
 		lua_remove(l, errfunc);
-		lua_gc(l, LUA_GCSTEP, 2);
 	}
 }
 
