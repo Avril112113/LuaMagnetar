@@ -1,0 +1,8 @@
+[package]
+name = "luamagnetar-wit-lua"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+heck = "0.5"
+wit-parser = { version = "0.264.0", default-features = false, features = ["std"] }

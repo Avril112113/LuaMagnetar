@@ -842,6 +842,7 @@ version = "1.0.0"
 dependencies = [
  "clap",
  "luamagnetar-shared",
+ "luamagnetar-wit-lua",
  "notify",
  "tokio",
  "wasmtime",
@@ -851,6 +852,14 @@ dependencies = [
 [[package]]
 name = "luamagnetar-shared"
 version = "0.1.0"
+
+[[package]]
+name = "luamagnetar-wit-lua"
+version = "0.1.0"
+dependencies = [
+ "heck",
+ "wit-parser",
+]
 
 [[package]]
 name = "mach2"

@@ -11,6 +11,9 @@ wasmtime = { version = "52.0.1", default-features = false, features = ["async", 
 wasmtime-wasi = { version = "52.0.1", default-features = false, features = ["p3"] }
 notify = { version = "9.0.1" }
 
+[build-dependencies]
+luamagnetar-wit-lua = { path = "../wit_lua_gen" }
+
 [profile.release]
 lto = "off"
 codegen-units = 16

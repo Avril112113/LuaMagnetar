@@ -110,6 +110,7 @@ name = "luamagnetar-runtime"
 version = "0.1.0"
 dependencies = [
  "luamagnetar-shared",
+ "luamagnetar-wit-lua",
  "mlua-sys",
  "wit-bindgen",
 ]
@@ -117,6 +118,14 @@ dependencies = [
 [[package]]
 name = "luamagnetar-shared"
 version = "0.1.0"
+
+[[package]]
+name = "luamagnetar-wit-lua"
+version = "0.1.0"
+dependencies = [
+ "heck",
+ "wit-parser",
+]
 
 [[package]]
 name = "memchr"

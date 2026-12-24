@@ -15,7 +15,7 @@ const TEMPLATE_WASM: &[u8] =
     include_bytes!("../../runtime/target/wasm32-wasip3/release/luamagnetar_runtime.wasm");
 const COMPILER_WASM: &[u8] =
     include_bytes!("../../compiler/target/wasm32-wasip3/release/luamagnetar_compiler.wasm");
-const MAGNETAR_IO_LUA: &str = include_str!("../../runtime/target/magnetar_io.lua");
+const MAGNETAR_IO_LUA: &str = include_str!(concat!(env!("OUT_DIR"), "/magnetar_io.lua"));
 
 bindgen!({
     path: "../compiler/wit/compiler.wit",

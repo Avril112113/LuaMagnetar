@@ -1,0 +1,707 @@
+//! Generates the Rust/Lua host bindings and LuaLS type definitions for a WIT world.
+//!
+//! WIT parsing is delegated to the `wit-parser` crate (already part of the
+//! `wit-bindgen` dependency tree), so this module only deals with the resolved
+//! interface model and code emission.
+
+#![forbid(unsafe_code)]
+
+use heck::{ToShoutySnakeCase, ToSnakeCase, ToUpperCamelCase};
+use std::fmt::Write as _;
+use std::path::Path;
+use wit_parser::{
+    Docs, Function, Interface, InterfaceId, PackageId, Resolve, Type, TypeDefKind, TypeId,
+    TypeOwner, WorldId, WorldItem, WorldKey,
+};
+
+const LUA_ENTRYPOINT_DOCS: &str = r#"--- Per-frame bot callback invoked once every simulation tick (100 Hz).
+--- If a global `run()` function is also defined, `run()` takes priority and `tick()` will not be called.
+function tick() end
+
+--- `run()` is wrapped into a Lua coroutine that's resumed every tick.
+--- This allows an infinite loop that calls either `coroutine.yield()` or `Bot.sleep()`
+--- If `run()` returns, it restarts on the following tick, acting like `tick()`.
+function run() end
+"#;
+
+/// Generated outputs for a WIT world.
+pub struct Generated {
+    /// Rust bridge included by `luamagnetar-runtime`.
+    pub rust_bridge: String,
+    /// LuaLS type definitions embedded by the `luamagnetar` CLI.
+    pub lua_types: String,
+}
+
+/// Parses `wit_path`, selects `world`, and generates the Rust bridge and Lua types.
+pub fn generate(wit_path: &Path, world: &str) -> Result<Generated, String> {
+    let mut resolve = Resolve::default();
+    let (package, _sources) = resolve
+        .push_path(wit_path)
+        .map_err(|e| format!("failed to parse WIT `{}`: {e:#}", wit_path.display()))?;
+    generate_from_resolve(&resolve, package, world)
+}
+
+fn generate_from_resolve(
+    resolve: &Resolve,
+    package: PackageId,
+    world: &str,
+) -> Result<Generated, String> {
+    let world_id = resolve
+        .select_world(&[package], Some(world))
+        .map_err(|e| format!("failed to select WIT world `{world}`: {e:#}"))?;
+    let generator = Generator { resolve };
+    let interfaces = generator.world_interfaces(world_id)?;
+    Ok(Generated {
+        rust_bridge: generator.emit_rust_bridge(&interfaces)?,
+        lua_types: generator.emit_lua_types(&interfaces)?,
+    })
+}
+
+struct InterfaceInfo<'a> {
+    rust_module: String,
+    global_name: String,
+    iface: &'a Interface,
+}
+
+struct Generator<'a> {
+    resolve: &'a Resolve,
+}
+
+impl<'a> Generator<'a> {
+    fn world_interfaces(&self, world_id: WorldId) -> Result<Vec<InterfaceInfo<'a>>, String> {
+        let world = &self.resolve.worlds[world_id];
+        let mut interfaces = Vec::new();
+        for (key, item) in &world.imports {
+            let WorldItem::Interface { id, .. } = item else {
+                continue;
+            };
+            let iface = &self.resolve.interfaces[*id];
+            let name = iface
+                .name
+                .as_deref()
+                .or_else(|| match key {
+                    WorldKey::Name(name) => Some(name.as_str()),
+                    WorldKey::Interface(_) => None,
+                })
+                .ok_or_else(|| {
+                    "anonymous interfaces in world imports are not supported".to_string()
+                })?;
+            let global_name = if name == "io" {
+                "Bot".to_string()
+            } else {
+                name.to_snake_case()
+            };
+            interfaces.push(InterfaceInfo {
+                rust_module: self.interface_rust_module(*id)?,
+                global_name,
+                iface,
+            });
+        }
+        Ok(interfaces)
+    }
+
+    fn interface_rust_module(&self, id: InterfaceId) -> Result<String, String> {
+        let iface = &self.resolve.interfaces[id];
+        let iface_name = iface
+            .name
+            .as_deref()
+            .ok_or_else(|| "anonymous interface in WIT package".to_string())?;
+        let package_id = iface
+            .package
+            .ok_or_else(|| format!("interface `{iface_name}` has no package"))?;
+        let package = &self.resolve.packages[package_id];
+        Ok(format!(
+            "crate::{}::{}::{}",
+            package.name.namespace.to_snake_case(),
+            package.name.name.to_snake_case(),
+            iface_name.to_snake_case(),
+        ))
+    }
+
+    fn type_rust_path(&self, fallback_module: &str, id: TypeId) -> Result<String, String> {
+        let typedef = &self.resolve.types[id];
+        let name = typedef
+            .name
+            .as_deref()
+            .ok_or_else(|| "anonymous type used in WIT interface".to_string())?
+            .to_upper_camel_case();
+        let module = match typedef.owner {
+            TypeOwner::Interface(owner) => self.interface_rust_module(owner)?,
+            _ => fallback_module.to_string(),
+        };
+        Ok(format!("{module}::{name}"))
+    }
+
+    fn emit_rust_bridge(&self, interfaces: &[InterfaceInfo<'_>]) -> Result<String, String> {
+        let mut out = String::from("// Auto-generated by luamagnetar-wit-lua. Do not edit.\n\n");
+        for info in interfaces {
+            self.emit_rust_interface(&mut out, info)?;
+        }
+        Ok(out)
+    }
+
+    fn emit_rust_interface(
+        &self,
+        out: &mut String,
+        info: &InterfaceInfo<'_>,
+    ) -> Result<(), String> {
+        for function in info.iface.functions.values() {
+            self.emit_rust_function(out, info, function)?;
+        }
+
+        let enums: Vec<(&str, &wit_parser::Enum)> = info
+            .iface
+            .types
+            .iter()
+            .filter_map(|(name, id)| match &self.resolve.types[*id].kind {
+                TypeDefKind::Enum(enum_) => Some((name.as_str(), enum_)),
+                _ => None,
+            })
+            .collect();
+
+        writeln!(
+            out,
+            "pub unsafe fn register_{}(L: *mut lua_State) {{",
+            info.global_name
+        )
+        .unwrap();
+        writeln!(out, "    unsafe {{").unwrap();
+        writeln!(
+            out,
+            "        lua_createtable(L, 0, {});",
+            info.iface.functions.len() + enums.len()
+        )
+        .unwrap();
+        for function in info.iface.functions.values() {
+            let name = function.name.to_snake_case();
+            writeln!(
+                out,
+                "        lua_pushcclosure(L, l_{}_{name}, 0);",
+                info.global_name
+            )
+            .unwrap();
+            writeln!(out, "        lua_setfield(L, -2, c\"{name}\".as_ptr());").unwrap();
+        }
+        for (name, enum_) in enums {
+            let type_name = name.to_upper_camel_case();
+            writeln!(out, "        lua_createtable(L, 0, {});", enum_.cases.len()).unwrap();
+            for (index, case) in enum_.cases.iter().enumerate() {
+                let variant = case.name.to_shouty_snake_case();
+                writeln!(out, "        lua_pushinteger(L, {index});").unwrap();
+                writeln!(out, "        lua_setfield(L, -2, c\"{variant}\".as_ptr());").unwrap();
+            }
+            writeln!(
+                out,
+                "        lua_setfield(L, -2, c\"{type_name}\".as_ptr());"
+            )
+            .unwrap();
+        }
+        writeln!(
+            out,
+            "        lua_setglobal(L, c\"{}\".as_ptr());",
+            info.global_name
+        )
+        .unwrap();
+        writeln!(out, "    }}").unwrap();
+        writeln!(out, "}}\n").unwrap();
+        Ok(())
+    }
+
+    fn emit_rust_function(
+        &self,
+        out: &mut String,
+        info: &InterfaceInfo<'_>,
+        function: &Function,
+    ) -> Result<(), String> {
+        let name = function.name.to_snake_case();
+        writeln!(
+            out,
+            "unsafe extern \"C-unwind\" fn l_{}_{name}(L: *mut lua_State) -> c_int {{",
+            info.global_name
+        )
+        .unwrap();
+        writeln!(out, "    unsafe {{").unwrap();
+
+        let mut args = Vec::new();
+        for (index, param) in function.params.iter().enumerate() {
+            let arg = format!("a{}", index + 1);
+            self.emit_param_conversion(out, &arg, index + 1, param.ty, info)?;
+            args.push(arg);
+        }
+
+        let call = format!("{}::{name}({})", info.rust_module, args.join(", "));
+        match function.result {
+            Some(result) => {
+                writeln!(out, "        let r = {call};").unwrap();
+                self.emit_push_value(out, "r", result, 8, info)?;
+                writeln!(out, "        1").unwrap();
+            }
+            None => {
+                writeln!(out, "        {call};").unwrap();
+                writeln!(out, "        0").unwrap();
+            }
+        }
+
+        writeln!(out, "    }}").unwrap();
+        writeln!(out, "}}\n").unwrap();
+        Ok(())
+    }
+
+    fn emit_param_conversion(
+        &self,
+        out: &mut String,
+        arg: &str,
+        lua_index: usize,
+        ty: Type,
+        info: &InterfaceInfo<'_>,
+    ) -> Result<(), String> {
+        let pad = "        ";
+        match ty {
+            Type::String => {
+                writeln!(out, "{pad}let mut {arg}_len = 0usize;").unwrap();
+                writeln!(
+                    out,
+                    "{pad}let {arg}_ptr = luaL_checklstring(L, {lua_index}, &mut {arg}_len);"
+                )
+                .unwrap();
+                writeln!(
+                    out,
+                    "{pad}let {arg}_bytes = core::slice::from_raw_parts({arg}_ptr as *const u8, {arg}_len);"
+                )
+                .unwrap();
+                writeln!(
+                    out,
+                    "{pad}let Ok({arg}) = core::str::from_utf8({arg}_bytes) else {{"
+                )
+                .unwrap();
+                writeln!(
+                    out,
+                    "{pad}    return luaL_error(L, c\"invalid UTF-8 string\".as_ptr());"
+                )
+                .unwrap();
+                writeln!(out, "{pad}}};").unwrap();
+            }
+            Type::Bool => {
+                writeln!(out, "{pad}let {arg} = lua_toboolean(L, {lua_index}) != 0;").unwrap();
+            }
+            Type::F32 | Type::F64 => {
+                let rust_ty = rust_primitive(ty).unwrap();
+                writeln!(
+                    out,
+                    "{pad}let {arg} = luaL_checknumber(L, {lua_index}) as {rust_ty};"
+                )
+                .unwrap();
+            }
+            Type::U8
+            | Type::U16
+            | Type::U32
+            | Type::U64
+            | Type::S8
+            | Type::S16
+            | Type::S32
+            | Type::S64 => {
+                let rust_ty = rust_primitive(ty).unwrap();
+                writeln!(
+                    out,
+                    "{pad}let {arg} = luaL_checkinteger(L, {lua_index}) as {rust_ty};"
+                )
+                .unwrap();
+            }
+            Type::Id(id) => {
+                let typedef = &self.resolve.types[id];
+                match &typedef.kind {
+                    TypeDefKind::Type(inner) => {
+                        self.emit_param_conversion(out, arg, lua_index, *inner, info)?;
+                    }
+                    TypeDefKind::Enum(enum_) => {
+                        let path = self.type_rust_path(&info.rust_module, id)?;
+                        let type_name = typedef
+                            .name
+                            .as_deref()
+                            .ok_or_else(|| "anonymous enum in WIT interface".to_string())?
+                            .to_upper_camel_case();
+                        writeln!(
+                            out,
+                            "{pad}let {arg}: {path} = match luaL_checkinteger(L, {lua_index}) {{"
+                        )
+                        .unwrap();
+                        for (index, case) in enum_.cases.iter().enumerate() {
+                            let variant = case.name.to_upper_camel_case();
+                            writeln!(out, "{pad}    {index} => {path}::{variant},").unwrap();
+                        }
+                        writeln!(
+                            out,
+                            "{pad}    _ => return luaL_error(L, c\"invalid value for {type_name}\".as_ptr()),"
+                        )
+                        .unwrap();
+                        writeln!(out, "{pad}}};").unwrap();
+                    }
+                    other => {
+                        return Err(format!(
+                            "cannot convert WIT type `{}` from Lua parameter",
+                            other.as_str()
+                        ));
+                    }
+                }
+            }
+            other => {
+                return Err(format!(
+                    "unsupported WIT parameter type `{other:?}` for `{}`",
+                    info.global_name
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_push_value(
+        &self,
+        out: &mut String,
+        expr: &str,
+        ty: Type,
+        indent: usize,
+        info: &InterfaceInfo<'_>,
+    ) -> Result<(), String> {
+        let pad = " ".repeat(indent);
+        match ty {
+            Type::Bool => {
+                writeln!(out, "{pad}lua_pushboolean(L, {expr} as c_int);").unwrap();
+            }
+            Type::F32 | Type::F64 => {
+                writeln!(out, "{pad}lua_pushnumber(L, {expr} as f64);").unwrap();
+            }
+            Type::U8
+            | Type::U16
+            | Type::U32
+            | Type::U64
+            | Type::S8
+            | Type::S16
+            | Type::S32
+            | Type::S64 => {
+                writeln!(out, "{pad}lua_pushinteger(L, {expr} as i64);").unwrap();
+            }
+            Type::String => {
+                writeln!(
+                    out,
+                    "{pad}lua_pushlstring(L, {expr}.as_ptr() as *const c_char, {expr}.len());"
+                )
+                .unwrap();
+            }
+            Type::Id(id) => {
+                let typedef = &self.resolve.types[id];
+                match &typedef.kind {
+                    TypeDefKind::Type(inner) => {
+                        self.emit_push_value(out, expr, *inner, indent, info)?;
+                    }
+                    TypeDefKind::Enum(_) => {
+                        writeln!(out, "{pad}lua_pushinteger(L, {expr} as i64);").unwrap();
+                    }
+                    TypeDefKind::Record(record) => {
+                        writeln!(out, "{pad}lua_createtable(L, 0, {});", record.fields.len())
+                            .unwrap();
+                        let field_indent = indent + 4;
+                        let field_pad = " ".repeat(field_indent);
+                        for field in &record.fields {
+                            let field_expr = format!("{expr}.{}", field.name.to_snake_case());
+                            self.emit_push_value(out, &field_expr, field.ty, field_indent, info)?;
+                            let field_name = field.name.to_snake_case();
+                            writeln!(
+                                out,
+                                "{field_pad}lua_setfield(L, -2, c\"{field_name}\".as_ptr());"
+                            )
+                            .unwrap();
+                        }
+                    }
+                    other => {
+                        return Err(format!(
+                            "cannot convert WIT type `{}` to Lua return value",
+                            other.as_str()
+                        ));
+                    }
+                }
+            }
+            other => {
+                return Err(format!(
+                    "unsupported WIT return type `{other:?}` for `{}`",
+                    info.global_name
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_lua_types(&self, interfaces: &[InterfaceInfo<'_>]) -> Result<String, String> {
+        let mut out =
+            String::from("---@meta\n-- Auto-generated by luamagnetar-wit-lua. Do not edit.\n\n");
+
+        for info in interfaces {
+            for (name, id) in &info.iface.types {
+                let typedef = &self.resolve.types[*id];
+                let TypeDefKind::Enum(enum_) = &typedef.kind else {
+                    continue;
+                };
+                emit_docs(&mut out, &typedef.docs, "");
+                let type_name = name.to_upper_camel_case();
+                writeln!(out, "---@enum {type_name}").unwrap();
+                writeln!(out, "local {type_name} = {{").unwrap();
+                for (index, case) in enum_.cases.iter().enumerate() {
+                    emit_docs(&mut out, &case.docs, "\t");
+                    let variant = case.name.to_shouty_snake_case();
+                    writeln!(out, "\t{variant} = {index},").unwrap();
+                }
+                writeln!(out, "}}\n").unwrap();
+            }
+
+            for (name, id) in &info.iface.types {
+                let typedef = &self.resolve.types[*id];
+                let TypeDefKind::Record(record) = &typedef.kind else {
+                    continue;
+                };
+                emit_docs(&mut out, &typedef.docs, "");
+                let type_name = name.to_upper_camel_case();
+                writeln!(out, "---@class {type_name}").unwrap();
+                for field in &record.fields {
+                    let field_name = field.name.to_snake_case();
+                    let lua_ty = self.lua_type(field.ty)?;
+                    let summary = doc_summary(&field.docs);
+                    if summary.is_empty() {
+                        writeln!(out, "---@field {field_name} {lua_ty}").unwrap();
+                    } else {
+                        writeln!(out, "---@field {field_name} {lua_ty} {summary}").unwrap();
+                    }
+                }
+                writeln!(out).unwrap();
+            }
+
+            emit_docs(&mut out, &info.iface.docs, "");
+            writeln!(out, "---@class {}_api", info.global_name).unwrap();
+            for (name, id) in &info.iface.types {
+                if matches!(self.resolve.types[*id].kind, TypeDefKind::Enum(_)) {
+                    let type_name = name.to_upper_camel_case();
+                    writeln!(out, "---@field {type_name} {type_name}").unwrap();
+                }
+            }
+            writeln!(out, "{} = {{}}\n", info.global_name).unwrap();
+
+            for function in info.iface.functions.values() {
+                emit_docs(&mut out, &function.docs, "");
+                let mut params = Vec::new();
+                for param in &function.params {
+                    let param_name = param.name.to_snake_case();
+                    let lua_ty = self.lua_type(param.ty)?;
+                    writeln!(out, "---@param {param_name} {lua_ty}").unwrap();
+                    params.push(param_name);
+                }
+                if let Some(result) = function.result {
+                    let lua_ty = self.lua_type(result)?;
+                    writeln!(out, "---@return {lua_ty}").unwrap();
+                }
+                let name = function.name.to_snake_case();
+                writeln!(
+                    out,
+                    "function {}.{name}({}) end\n",
+                    info.global_name,
+                    params.join(", ")
+                )
+                .unwrap();
+            }
+        }
+
+        out.push_str(LUA_ENTRYPOINT_DOCS);
+        Ok(out)
+    }
+
+    fn lua_type(&self, ty: Type) -> Result<String, String> {
+        Ok(match ty {
+            Type::Bool => "boolean".to_string(),
+            Type::U8
+            | Type::U16
+            | Type::U32
+            | Type::U64
+            | Type::S8
+            | Type::S16
+            | Type::S32
+            | Type::S64 => "integer".to_string(),
+            Type::F32 | Type::F64 => "number".to_string(),
+            Type::String => "string".to_string(),
+            Type::Id(id) => {
+                let typedef = &self.resolve.types[id];
+                match &typedef.kind {
+                    TypeDefKind::Type(inner) => self.lua_type(*inner)?,
+                    TypeDefKind::Enum(_) | TypeDefKind::Record(_) => typedef
+                        .name
+                        .as_deref()
+                        .ok_or_else(|| "anonymous named type in WIT interface".to_string())?
+                        .to_upper_camel_case(),
+                    other => {
+                        return Err(format!(
+                            "unsupported WIT type `{}` in Lua type mapping",
+                            other.as_str()
+                        ));
+                    }
+                }
+            }
+            other => {
+                return Err(format!(
+                    "unsupported WIT type `{other:?}` in Lua type mapping"
+                ));
+            }
+        })
+    }
+}
+
+fn rust_primitive(ty: Type) -> Option<&'static str> {
+    Some(match ty {
+        Type::Bool => "bool",
+        Type::U8 => "u8",
+        Type::U16 => "u16",
+        Type::U32 => "u32",
+        Type::U64 => "u64",
+        Type::S8 => "i8",
+        Type::S16 => "i16",
+        Type::S32 => "i32",
+        Type::S64 => "i64",
+        Type::F32 => "f32",
+        Type::F64 => "f64",
+        _ => return None,
+    })
+}
+
+fn emit_docs(out: &mut String, docs: &Docs, indent: &str) {
+    let Some(contents) = docs.contents.as_deref() else {
+        return;
+    };
+    for line in contents.split('\n') {
+        if line.is_empty() {
+            writeln!(out, "{indent}---").unwrap();
+        } else {
+            writeln!(out, "{indent}--- {line}").unwrap();
+        }
+    }
+}
+
+fn doc_summary(docs: &Docs) -> String {
+    docs.contents
+        .as_deref()
+        .map(|contents| {
+            contents
+                .split('\n')
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generates_bridge_and_types_from_world_imports() {
+        let mut resolve = Resolve::default();
+        let package = resolve
+            .push_str(
+                "test.wit",
+                r#"
+                    package example:bot;
+
+                    interface io {
+                        enum craft-type {
+                            ship,
+                            missile,
+                        }
+
+                        record position {
+                            /// X coordinate.
+                            x: f64,
+                            y: f64,
+                        }
+
+                        /// Returns the craft position.
+                        get-position: func() -> position;
+
+                        /// Sets thrust.
+                        set-thrust: func(id: u8, value: f32);
+                    }
+
+                    interface unused {
+                        unused: func();
+                    }
+
+                    world bot {
+                        import io;
+                        export tick: func();
+                    }
+                "#,
+            )
+            .unwrap();
+
+        let generated = generate_from_resolve(&resolve, package, "bot").unwrap();
+
+        assert!(generated.rust_bridge.contains("l_Bot_get_position"));
+        assert!(
+            generated
+                .rust_bridge
+                .contains("crate::example::bot::io::get_position()")
+        );
+        assert!(
+            generated
+                .rust_bridge
+                .contains("lua_pushnumber(L, r.x as f64);")
+        );
+        assert!(
+            generated
+                .rust_bridge
+                .contains("lua_setfield(L, -2, c\"x\".as_ptr())")
+        );
+        assert!(generated.rust_bridge.contains("pub unsafe fn register_Bot"));
+        assert!(!generated.rust_bridge.contains("unused"));
+
+        assert!(generated.lua_types.contains("---@enum CraftType"));
+        assert!(generated.lua_types.contains("---@class Position"));
+        assert!(
+            generated
+                .lua_types
+                .contains("---@field x number X coordinate.")
+        );
+        assert!(
+            generated
+                .lua_types
+                .contains("--- Returns the craft position.")
+        );
+        assert!(!generated.lua_types.contains("unused"));
+    }
+
+    #[test]
+    fn rejects_invalid_enum_discriminants_in_bridge() {
+        let mut resolve = Resolve::default();
+        let package = resolve
+            .push_str(
+                "test.wit",
+                r#"
+                    package example:bot;
+
+                    interface io {
+                        enum mode { on, off }
+                        set-mode: func(mode: mode);
+                    }
+
+                    world bot {
+                        import io;
+                    }
+                "#,
+            )
+            .unwrap();
+
+        let generated = generate_from_resolve(&resolve, package, "bot").unwrap();
+        assert!(
+            generated
+                .rust_bridge
+                .contains("0 => crate::example::bot::io::Mode::On,")
+        );
+        assert!(generated.rust_bridge.contains("invalid value for Mode"));
+        assert!(!generated.rust_bridge.contains("transmute"));
+    }
+}

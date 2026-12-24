@@ -20,7 +20,7 @@ Commands:
 - [./crates/shared/](./crates/shared/) - A few shared config values, notably `BUNDLE_CAPACITY`.  
 - [./lua-wasm32-wasip3/](./lua-wasm32-wasip3/) - Built from a modified version of Lua's Makefile. (I really should put this into a GH repo...)  
 - [./build.bat](./build.bat) - Just a little helper to build all the 3 separate crates.  
-- [./gen_wit_lua.py](./gen_wit_lua.py) - Generates the rust code to bind the bot API to Lua and generates the Lua typing.  
+- [./crates/wit_lua_gen/](./crates/wit_lua_gen/) - Parses the bot WIT to generate the Rust-to-Lua bindings and LuaLS types.  
 - [./libsetjmp.a](./libsetjmp.a) - Copied from wasi-sdk sysroot.  
 
 
