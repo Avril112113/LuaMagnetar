@@ -17,39 +17,260 @@ WIT_TO_LUA = {
 def pascal_case(kebab: str) -> str:
 	return "".join(p.capitalize() for p in kebab.split("-"))
 
+def format_doc(doc: list, indent: str = "") -> list:
+	return [f"{indent}---{line}" if line else f"{indent}---" for line in doc]
+
+def doc_summary(doc: list) -> str:
+	return " ".join(line.strip() for line in doc if line.strip())
+
+def tokenize_wit(wit_text: str) -> list:
+	tokens = []
+	pending_docs = []
+	i, n = 0, len(wit_text)
+
+	while i < n:
+		c = wit_text[i]
+		if c.isspace():
+			i += 1
+			continue
+		if wit_text.startswith("///", i):
+			end = wit_text.find("\n", i)
+			if end == -1:
+				end = n
+			pending_docs.append(wit_text[i + 3 : end].rstrip())
+			i = end + 1
+			continue
+		if wit_text.startswith("/**", i) and not wit_text.startswith("/**/", i):
+			end = wit_text.find("*/", i + 3)
+			if end == -1:
+				end = n
+			for line in wit_text[i + 3 : end].splitlines():
+				line = line.strip()
+				if line.startswith("*"):
+					line = line[1:]
+					if line.startswith(" "):
+						line = line[1:]
+				pending_docs.append(line)
+			i = end + 2
+			continue
+		if wit_text.startswith("//", i):
+			end = wit_text.find("\n", i)
+			i = n if end == -1 else end + 1
+			continue
+		if wit_text.startswith("/*", i):
+			depth, j = 1, i + 2
+			while j < n and depth:
+				if wit_text.startswith("/*", j):
+					depth += 1
+					j += 2
+				elif wit_text.startswith("*/", j):
+					depth -= 1
+					j += 2
+				else:
+					j += 1
+			i = j
+			continue
+		if c == '"':
+			j = i + 1
+			while j < n:
+				if wit_text[j] == "\\":
+					j += 2
+				elif wit_text[j] == '"':
+					j += 1
+					break
+				else:
+					j += 1
+			tokens.append((wit_text[i:j], pending_docs))
+			pending_docs = []
+			i = j
+			continue
+		if wit_text.startswith("->", i):
+			tokens.append(("->", pending_docs))
+			pending_docs = []
+			i += 2
+			continue
+		if c in "{}():;,<>=":
+			tokens.append((c, pending_docs))
+			pending_docs = []
+			i += 1
+			continue
+		j = i
+		while j < n:
+			if wit_text[j].isspace() or wit_text[j] in '{}():;,<>="':
+				break
+			if wit_text.startswith("//", j) or wit_text.startswith("/*", j):
+				break
+			j += 1
+		tokens.append((wit_text[i:j], pending_docs))
+		pending_docs = []
+		i = j
+	return tokens
+
+def find_matching(tokens: list, open_idx: int) -> int:
+	depth = 0
+	for idx in range(open_idx, len(tokens)):
+		if tokens[idx][0] == "{":
+			depth += 1
+		elif tokens[idx][0] == "}":
+			depth -= 1
+			if depth == 0:
+				return idx
+	return len(tokens) - 1
+
+def collect_type(tokens: list, idx: int, limit: int, stop: tuple) -> tuple:
+	parts = []
+	depth = 0
+	while idx < limit:
+		v = tokens[idx][0]
+		if v in "<(":
+			depth += 1
+		elif v in ">)":
+			if depth == 0:
+				break
+			depth -= 1
+		if depth == 0 and v in stop:
+			break
+		parts.append(v)
+		idx += 1
+	return "".join(parts), idx
+
 def parse_wit(wit_text: str) -> list:
 	clean = "\n".join(line.split("//", 1)[0] for line in wit_text.splitlines())
 	pkg_m = re.search(r"package\s+([a-zA-Z0-9_:-]+)\s*;", clean)
 	pkg = pkg_m.group(1) if pkg_m else "magnetar:bot"
+	tokens = tokenize_wit(wit_text)
 	interfaces = []
 
-	for im in re.finditer(r"interface\s+([a-zA-Z0-9_-]+)\s*\{", clean):
-		name = im.group(1)
-		pos, depth = im.end(), 1
-		while pos < len(clean) and depth > 0:
-			depth += (clean[pos] == "{") - (clean[pos] == "}")
-			pos += 1
-		body = clean[im.end() : pos - 1]
+	i = 0
+	while i < len(tokens):
+		if tokens[i][0] != "interface" or i + 1 >= len(tokens):
+			i += 1
+			continue
+		name = tokens[i + 1][0]
+		iface_docs = tokens[i][1] + tokens[i + 1][1]
+		open_i = i + 2
+		while open_i < len(tokens) and tokens[open_i][0] != "{":
+			open_i += 1
+		if open_i >= len(tokens):
+			break
+		close_i = find_matching(tokens, open_i)
 
-		enums = {
-			m.group(1): [v.strip() for v in m.group(2).split(",") if v.strip()]
-			for m in re.finditer(r"enum\s+([a-zA-Z0-9_-]+)\s*\{([^}]*)\}", body)
-		}
+		enums = {}
+		enum_docs = {}
+		enum_variant_docs = {}
 		records = {}
-		for m in re.finditer(r"record\s+([a-zA-Z0-9_-]+)\s*\{([^}]*)\}", body):
-			fields = [
-				tuple(x.strip() for x in line.split(":", 1))
-				for line in m.group(2).split(",") if ":" in line
-			]
-			records[m.group(1)] = fields
-
+		record_docs = {}
+		field_docs = {}
 		funcs = []
-		for m in re.finditer(r"([a-zA-Z0-9_-]+)\s*:\s*func\(([^)]*)\)(?:\s*->\s*([a-zA-Z0-9_-]+))?\s*;", body):
-			raw_p = m.group(2).strip()
-			params = [tuple(x.strip() for x in p.split(":", 1)) for p in raw_p.split(",")] if raw_p else []
-			funcs.append((m.group(1), params, m.group(3).strip() if m.group(3) else None))
+		func_docs = {}
+		param_docs = {}
 
-		interfaces.append({"pkg": pkg, "name": name, "enums": enums, "records": records, "funcs": funcs})
+		k = open_i + 1
+		while k < close_i:
+			val, docs = tokens[k]
+
+			if val == "enum" and k + 1 < close_i:
+				ename = tokens[k + 1][0]
+				enum_docs[ename] = docs + tokens[k + 1][1]
+				ob = k + 2
+				while ob < close_i and tokens[ob][0] != "{":
+					ob += 1
+				cb = find_matching(tokens, ob)
+				variants = []
+				vdocs = {}
+				p = ob + 1
+				while p < cb:
+					if tokens[p][0] == ",":
+						p += 1
+						continue
+					variant, vdoc = tokens[p]
+					variants.append(variant)
+					vdocs[variant] = vdoc
+					p += 1
+				enums[ename] = variants
+				enum_variant_docs[ename] = vdocs
+				k = cb + 1
+				continue
+
+			if val == "record" and k + 1 < close_i:
+				rname = tokens[k + 1][0]
+				record_docs[rname] = docs + tokens[k + 1][1]
+				ob = k + 2
+				while ob < close_i and tokens[ob][0] != "{":
+					ob += 1
+				cb = find_matching(tokens, ob)
+				fields = []
+				fdocs = {}
+				p = ob + 1
+				while p < cb:
+					if tokens[p][0] == ",":
+						p += 1
+						continue
+					fname, fdoc = tokens[p]
+					fdocs[fname] = fdoc
+					p += 1
+					if p < cb and tokens[p][0] == ":":
+						p += 1
+					ftype, p = collect_type(tokens, p, cb, (",",))
+					fields.append((fname, ftype))
+					if p < cb and tokens[p][0] == ",":
+						p += 1
+				records[rname] = fields
+				field_docs[rname] = fdocs
+				k = cb + 1
+				continue
+
+			if (
+				k + 3 < close_i
+				and tokens[k + 1][0] == ":"
+				and tokens[k + 2][0] == "func"
+				and tokens[k + 3][0] == "("
+			):
+				fname = val
+				func_docs[fname] = docs
+				p = k + 4
+				params = []
+				pdocs = {}
+				while p < close_i and tokens[p][0] != ")":
+					if tokens[p][0] == ",":
+						p += 1
+						continue
+					pname, pdoc = tokens[p]
+					pdocs[pname] = pdoc
+					p += 1
+					if p < close_i and tokens[p][0] == ":":
+						p += 1
+					ptype, p = collect_type(tokens, p, close_i, (",", ")"))
+					params.append((pname, ptype))
+					if p < close_i and tokens[p][0] == ",":
+						p += 1
+				ret = None
+				if p + 1 < close_i and tokens[p + 1][0] == "->":
+					ret, p = collect_type(tokens, p + 2, close_i, (";",))
+				while p < close_i and tokens[p][0] != ";":
+					p += 1
+				funcs.append((fname, params, ret))
+				param_docs[fname] = pdocs
+				k = p + 1
+				continue
+
+			k += 1
+
+		interfaces.append({
+			"pkg": pkg,
+			"name": name,
+			"doc": iface_docs,
+			"enums": enums,
+			"enum_docs": enum_docs,
+			"enum_variant_docs": enum_variant_docs,
+			"records": records,
+			"record_docs": record_docs,
+			"field_docs": field_docs,
+			"funcs": funcs,
+			"func_docs": func_docs,
+			"param_docs": param_docs,
+		})
+		i = close_i + 1
 	return interfaces
 
 def generate_rust(interfaces: list) -> str:
@@ -127,26 +348,43 @@ def generate_lua_meta(interfaces: list) -> str:
 		gname = "Bot" if iface["name"] == "io" else iface["name"].replace("-", "_")
 		for ename, variants in iface["enums"].items():
 			ep = pascal_case(ename)
+			out.extend(format_doc(iface["enum_docs"].get(ename, [])))
 			out.append(f"---@enum {ep}\nlocal {ep} = {{")
-			out.extend(f"\t{v.replace('-', '_').upper()} = {i}," for i, v in enumerate(variants))
+			for i, v in enumerate(variants):
+				variant_doc = iface["enum_variant_docs"].get(ename, {}).get(v, [])
+				out.extend(format_doc(variant_doc, "\t"))
+				out.append(f"\t{v.replace('-', '_').upper()} = {i},")
 			out.append("}\n")
 
 		for rname, fields in iface["records"].items():
+			out.extend(format_doc(iface["record_docs"].get(rname, [])))
 			out.append(f"---@class {pascal_case(rname)}")
+			field_docs = iface["field_docs"].get(rname, {})
 			for fn, ft in fields:
-				out.append(f"---@field {fn.replace('-', '_')} {WIT_TO_LUA.get(ft, pascal_case(ft))}")
+				field_line = f"---@field {fn.replace('-', '_')} {WIT_TO_LUA.get(ft, pascal_case(ft))}"
+				desc = doc_summary(field_docs.get(fn, []))
+				if desc:
+					field_line += f" {desc}"
+				out.append(field_line)
 			out.append("")
 
+		out.extend(format_doc(iface["doc"]))
 		out.append(f"---@class {gname}_api")
 		out.extend(f"---@field {pascal_case(e)} {pascal_case(e)}" for e in iface["enums"])
 		out.append(f"{gname} = {{}}\n")
 
 		for fname, params, ret in iface["funcs"]:
 			pnames = []
+			out.extend(format_doc(iface["func_docs"].get(fname, [])))
+			func_param_docs = iface["param_docs"].get(fname, {})
 			for pn, pt in params:
 				p_lua = pn.replace("-", "_")
 				pnames.append(p_lua)
-				out.append(f"---@param {p_lua} {WIT_TO_LUA.get(pt, pascal_case(pt))}")
+				param_line = f"---@param {p_lua} {WIT_TO_LUA.get(pt, pascal_case(pt))}"
+				desc = doc_summary(func_param_docs.get(pn, []))
+				if desc:
+					param_line += f" {desc}"
+				out.append(param_line)
 			if ret:
 				out.append(f"---@return {WIT_TO_LUA.get(ret, pascal_case(ret))}")
 			out.append(f"function {gname}.{fname.replace('-', '_')}({', '.join(pnames)}) end\n")
