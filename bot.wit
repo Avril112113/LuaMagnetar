@@ -56,14 +56,14 @@ interface io {
     }
 
     record vector {
-        /// Local X, positive to the right.
+        /// Local X, positive forward.
         x: f64,
-        /// Local Y, positive forward.
+        /// Local Y, positive to the left.
         y: f64,
     }
 
     record thruster-config {
-        /// Offset from the craft's center in world units.
+        /// Craft-local offset from the center in world units.
         mount: vector,
         /// Unit vector of the applied force in craft coordinates.
         direction: vector,
@@ -107,7 +107,7 @@ interface io {
     }
 
     record turret-config {
-        /// Offset from the craft's center in world units.
+        /// Craft-local offset from the center in world units.
         mount: vector,
         /// Starting angle in radians counterclockwise from local forward.
         initial-angle: f32,
@@ -139,7 +139,7 @@ interface io {
     record craft-config {
         /// Mass of this craft.
         mass: f64,
-        /// Hull width (X) and length (Y) in world units.
+        /// Hull length (X) and width (Y) in world units.
         size: vector,
         /// Rotational inertia about the craft's center.
         moment-of-inertia: f64,
@@ -246,6 +246,15 @@ interface io {
     /// Returns true in local play and false in the Arena and during validation.
     /// The drawing limit and viewer visibility settings do not affect the result.
     debug-enabled: func() -> bool;
+
+    /// True when local play collects diagnostics for the viewer or a file.
+    /// Use this to skip expensive calculations when diagnostics are off.
+    diagnostics-enabled: func() -> bool;
+
+    /// Plot a number for this craft and bot tick in local diagnostics.
+    /// The last finite value for each name wins. Skipped ticks leave gaps.
+    /// Calls outside a tick or without local diagnostics are ignored.
+    debug-plot: func(name: string, value: f64);
 
     /// Draws a circle at a world-space position in the local viewer and replay.
     /// Zoom and viewer settings determine its radius. Color uses the low 24 bits as 0xRRGGBB.
