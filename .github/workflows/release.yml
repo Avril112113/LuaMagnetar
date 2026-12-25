@@ -2,6 +2,8 @@ name: Release
 
 on:
   push:
+    tags:
+      - "**"
   workflow_dispatch:
     inputs:
       tag:
@@ -10,23 +12,18 @@ on:
         type: string
 
 concurrency:
-  group: release-${{ github.sha }}
+  group: release-${{ inputs.tag || github.ref }}
   cancel-in-progress: false
 
 jobs:
-  build:
-    uses: ./.github/workflows/build.yml
-    permissions:
-      contents: read
-    with:
-      ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || '' }}
-
-  release:
-    name: Publish GitHub release
-    needs: build
+  resolve:
+    name: Resolve release tags
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
+    outputs:
+      tags: ${{ steps.resolve.outputs.tags }}
+      has_tags: ${{ steps.resolve.outputs.has_tags }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -35,48 +32,21 @@ jobs:
           fetch-depth: 0
           fetch-tags: true
 
-      # GitHub suppresses tag push events when more than three tags are pushed
-      # at once, so branch pushes also resolve tags pointing at the pushed
-      # commits and publish any that were pushed together with the commits.
       - name: Resolve tags
         id: resolve
         env:
-          EVENT_NAME: ${{ github.event_name }}
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
           INPUT_TAG: ${{ inputs.tag || '' }}
-          BEFORE: ${{ github.event.before || '' }}
-          AFTER: ${{ github.event.after || '' }}
           HEAD_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          zero_sha="0000000000000000000000000000000000000000"
           tags=""
           if [ -n "$INPUT_TAG" ]; then
             git rev-parse --verify "refs/tags/$INPUT_TAG" >/dev/null
             tags="$INPUT_TAG"
           elif [ "$REF_TYPE" = "tag" ]; then
             tags="$REF_NAME"
-          elif [ "$EVENT_NAME" = "push" ]; then
-            if [ -z "$AFTER" ] || [ "$AFTER" = "$zero_sha" ]; then
-              tags=""
-            elif [ -z "$BEFORE" ] || [ "$BEFORE" = "$zero_sha" ]; then
-              tags=$(git tag --points-at "$AFTER")
-            else
-              if git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
-                pushed_commits=$(git rev-list "$BEFORE..$AFTER")
-              else
-                pushed_commits=$(git rev-list -n 1 "$AFTER")
-              fi
-              while IFS= read -r tag; do
-                [ -n "$tag" ] || continue
-                tag_commit=$(git rev-parse -q --verify "$tag^{commit}" || true)
-                [ -n "$tag_commit" ] || continue
-                if grep -qxF "$tag_commit" <<<"$pushed_commits"; then
-                  tags+="${tags:+$'\n'}$tag"
-                fi
-              done < <(git for-each-ref --format='%(refname:short)' refs/tags)
-            fi
           else
             tags=$(git tag --points-at "$HEAD_SHA")
           fi
@@ -92,42 +62,104 @@ jobs:
             echo "$tags"
           else
             echo "has_tags=false" >> "$GITHUB_OUTPUT"
-            echo "No tags matched this push; skipping release."
+            echo "No tags to release for this ref."
           fi
 
-      - name: Download built executables
-        if: steps.resolve.outputs.has_tags == 'true'
-        uses: actions/download-artifact@v8
+  build:
+    name: Build ${{ matrix.asset }}
+    needs: resolve
+    if: needs.resolve.outputs.has_tags == 'true'
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            binary: luamagnetar.exe
+            asset: luamagnetar-windows-x86_64.exe
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            binary: luamagnetar
+            asset: luamagnetar-linux-x86_64
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            binary: luamagnetar
+            asset: luamagnetar-macos-aarch64
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            binary: luamagnetar
+            asset: luamagnetar-macos-x86_64
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
         with:
-          path: dist
-          merge-multiple: true
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
 
-      - name: Publish GitHub release
-        if: steps.resolve.outputs.has_tags == 'true'
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip3, ${{ matrix.target }}
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+          workspaces: |
+            crates/runtime -> target
+            crates/compiler -> target
+            crates/cli -> target
+
+      - name: Build runtime (wasm32-wasip3)
+        working-directory: crates/runtime
+        run: cargo build --release --locked --target wasm32-wasip3
+
+      - name: Build compiler (wasm32-wasip3)
+        working-directory: crates/compiler
+        run: cargo build --release --locked --target wasm32-wasip3
+
+      - name: Build CLI
+        working-directory: crates/cli
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Stage executable
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp "crates/cli/target/${{ matrix.target }}/release/${{ matrix.binary }}" "dist/${{ matrix.asset }}"
+
+      - name: Publish executable to release
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TAGS: ${{ steps.resolve.outputs.tags }}
+          TAGS: ${{ needs.resolve.outputs.tags }}
+          ASSET: ${{ matrix.asset }}
         run: |
           set -euo pipefail
-          publish_tag() {
+          publish_asset() {
             local tag="$1"
+            local asset="$2"
             local attempt
-            for attempt in 1 2 3 4 5; do
-              if gh release view "$tag" >/dev/null 2>&1; then
-                gh release upload "$tag" dist/* --clobber && return 0
-              else
-                gh release create "$tag" dist/* \
+            for attempt in 1 2 3 4 5 6 7 8 9 10; do
+              if ! gh release view "$tag" >/dev/null 2>&1; then
+                gh release create "$tag" \
                   --title "$tag" \
-                  --generate-notes && return 0
+                  --generate-notes >/dev/null 2>&1 || true
               fi
-              echo "Publishing $tag failed (attempt $attempt); retrying..." >&2
-              sleep 5
+              if gh release view "$tag" >/dev/null 2>&1 &&
+                 gh release upload "$tag" "dist/$asset" --clobber; then
+                return 0
+              fi
+              echo "Publishing $asset to $tag failed (attempt $attempt); retrying..." >&2
+              sleep 3
             done
-            echo "Failed to publish release for $tag" >&2
+            echo "Failed to publish $asset to $tag" >&2
             return 1
           }
           while IFS= read -r tag; do
             [ -n "$tag" ] || continue
-            publish_tag "$tag"
+            publish_asset "$tag" "$ASSET"
           done <<< "$TAGS"
