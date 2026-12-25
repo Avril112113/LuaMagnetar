@@ -199,6 +199,9 @@ interface io {
     /// During initialization, returns the craft's maximum health.
     get-health: func() -> u32;
 
+    /// Returns the bot's fuel usage for the previous tick.
+    get-last-tick-fuel-used: func() -> u64;
+
     /// Requests destruction of this craft before it moves or fires this tick.
     /// Missiles deal splash damage at their current center. Ships cause no blast.
     /// Repeated calls in one tick count as one request.
