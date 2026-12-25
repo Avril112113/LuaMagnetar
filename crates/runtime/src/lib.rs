@@ -311,6 +311,25 @@ unsafe extern "C-unwind" fn l_print_gated(L: *mut lua_State) -> c_int {
 	}
 }
 
+/// Registry key shared with generated bindings: the user-provided metatable
+/// applied to returned vector-like records.
+const VECTOR_METATABLE_KEY: &core::ffi::CStr = c"luamagnetar.vector_metatable";
+
+/// Sets the metatable applied to returned vector tables; nil clears it.
+unsafe extern "C-unwind" fn l_Bot_set_vector_metatable(L: *mut lua_State) -> c_int {
+	unsafe {
+		if lua_isnoneornil(L, 1) != 0 {
+			lua_pushnil(L);
+		} else if lua_istable(L, 1) == 0 {
+			return luaL_error(L, c"expected table or nil for vector metatable".as_ptr());
+		} else {
+			lua_pushvalue(L, 1);
+		}
+		lua_setfield(L, LUA_REGISTRYINDEX, VECTOR_METATABLE_KEY.as_ptr());
+		0
+	}
+}
+
 /// Replaces selected generated bindings and `print` with runtime wrappers.
 unsafe fn install_runtime_overrides(l: *mut lua_State) {
 	unsafe {
@@ -333,6 +352,9 @@ unsafe fn install_runtime_overrides(l: *mut lua_State) {
 
 		lua_pushcfunction(l, l_Bot_debug_text_relative_gated);
 		lua_setfield(l, -2, c"debug_text_relative".as_ptr());
+
+		lua_pushcfunction(l, l_Bot_set_vector_metatable);
+		lua_setfield(l, -2, c"set_vector_metatable".as_ptr());
 
 		lua_pop(l, 1);
 

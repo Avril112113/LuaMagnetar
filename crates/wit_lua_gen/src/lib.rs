@@ -15,6 +15,20 @@ use wit_parser::{
     TypeOwner, WorldId, WorldItem, WorldKey,
 };
 
+/// Lua registry key shared with the runtime setter for the user-provided
+/// metatable applied to returned vector-like records.
+const VECTOR_METATABLE_REGISTRY_KEY: &str = "luamagnetar.vector_metatable";
+
+/// Runtime-only helpers exposed on the Lua `Bot` table.
+const LUA_RUNTIME_API_DOCS: &str = r#"--- Sets the metatable applied to returned vector tables (`Vector`, `Position`, `Velocity`, and other x/y records).
+--- Pass a Vector2 metatable to enable its methods and operators, or nil to clear it.
+--- Call during startup before retrieving vectors from Bot.
+--- To expose Vector2 methods to LuaLS, add `---@class Vector : Vector2` in your own code.
+---@param metatable table|nil
+function Bot.set_vector_metatable(metatable) end
+
+"#;
+
 const LUA_ENTRYPOINT_DOCS: &str = r#"--- Per-frame bot callback invoked once every simulation tick (100 Hz).
 --- If a global `run()` function is also defined, `run()` takes priority and `tick()` will not be called.
 function tick() end
@@ -171,6 +185,64 @@ impl<'a> Generator<'a> {
             }
             _ => false,
         }
+    }
+
+    fn type_is_number(&self, ty: Type) -> bool {
+        match ty {
+            Type::U8
+            | Type::U16
+            | Type::U32
+            | Type::U64
+            | Type::S8
+            | Type::S16
+            | Type::S32
+            | Type::S64
+            | Type::F32
+            | Type::F64 => true,
+            Type::Id(id) => match &self.resolve.types[id].kind {
+                TypeDefKind::Type(inner) => self.type_is_number(*inner),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// A vector-like record has exactly two numeric fields named `x` and `y`.
+    fn record_is_vector_like(&self, id: TypeId) -> bool {
+        let TypeDefKind::Record(record) = &self.resolve.types[id].kind else {
+            return false;
+        };
+        if record.fields.len() != 2 {
+            return false;
+        }
+        let mut has_x = false;
+        let mut has_y = false;
+        for field in &record.fields {
+            match field.name.as_str() {
+                "x" => {
+                    if !self.type_is_number(field.ty) {
+                        return false;
+                    }
+                    has_x = true;
+                }
+                "y" => {
+                    if !self.type_is_number(field.ty) {
+                        return false;
+                    }
+                    has_y = true;
+                }
+                _ => return false,
+            }
+        }
+        has_x && has_y
+    }
+
+    fn interface_has_vector_record(&self, info: &InterfaceInfo<'_>) -> bool {
+        info.iface.types.iter().any(|(name, id)| {
+            name.as_str() == "vector"
+                && matches!(self.resolve.types[*id].kind, TypeDefKind::Record(_))
+                && self.record_is_vector_like(*id)
+        })
     }
 
     fn effective_list_element(&self, ty: Type) -> Option<Type> {
@@ -1303,6 +1375,18 @@ impl<'a> Generator<'a> {
                             )?;
                             writeln!(out, "{field_pad}lua_rawset(L, -3);").unwrap();
                         }
+                        if self.record_is_vector_like(id) {
+                            writeln!(
+                                out,
+                                "{pad}lua_getfield(L, LUA_REGISTRYINDEX, c\"{VECTOR_METATABLE_REGISTRY_KEY}\".as_ptr());"
+                            )
+                            .unwrap();
+                            writeln!(out, "{pad}if lua_istable(L, -1) != 0 {{").unwrap();
+                            writeln!(out, "{pad}    lua_setmetatable(L, -2);").unwrap();
+                            writeln!(out, "{pad}}} else {{").unwrap();
+                            writeln!(out, "{pad}    lua_pop(L, 1);").unwrap();
+                            writeln!(out, "{pad}}}").unwrap();
+                        }
                     }
                     TypeDefKind::Option(payload) => {
                         let v = tg.fresh("v");
@@ -1503,7 +1587,8 @@ impl<'a> Generator<'a> {
              --   variant        -> { tag = \"<case-name>\", value = <payload or nil> }\n\
              --   result<ok,err> -> { tag = \"ok\" | \"err\", value = <payload or nil> }\n\
              --   flags          -> integer bitmask\n\
-             --   char           -> integer Unicode codepoint\n\n",
+             --   char           -> integer Unicode codepoint\n\
+             --   vector records -> tables with numeric x/y fields receive the metatable set by Bot.set_vector_metatable\n\n",
         );
 
         for info in interfaces {
@@ -1546,6 +1631,7 @@ impl<'a> Generator<'a> {
                 writeln!(out).unwrap();
             }
 
+            let has_vector = self.interface_has_vector_record(info);
             for (name, id) in &info.iface.types {
                 let typedef = &self.resolve.types[*id];
                 let TypeDefKind::Record(record) = &typedef.kind else {
@@ -1553,7 +1639,11 @@ impl<'a> Generator<'a> {
                 };
                 emit_docs(&mut out, &typedef.docs, "");
                 let type_name = name.to_upper_camel_case();
-                writeln!(out, "---@class {type_name}").unwrap();
+                if has_vector && name.as_str() != "vector" && self.record_is_vector_like(*id) {
+                    writeln!(out, "---@class {type_name} : Vector").unwrap();
+                } else {
+                    writeln!(out, "---@class {type_name}").unwrap();
+                }
                 for field in &record.fields {
                     let field_name = field.name.to_snake_case();
                     let lua_ty = self.lua_type(field.ty)?;
@@ -1669,6 +1759,7 @@ impl<'a> Generator<'a> {
             }
         }
 
+        out.push_str(LUA_RUNTIME_API_DOCS);
         out.push_str(LUA_ENTRYPOINT_DOCS);
         Ok(out)
     }
@@ -2382,6 +2473,80 @@ mod tests {
             types.contains("depth-first field order (name, tags, point.x, point.y, opt, kind)")
         );
         assert!(types.contains("function Bot.take_config_flat(c) end"));
+    }
+
+    #[test]
+    fn sets_vector_metatable_and_inherits_vector_types() {
+        let mut resolve = Resolve::default();
+        let package = resolve
+            .push_str(
+                "vector.wit",
+                r#"
+                    package example:bot;
+
+                    interface io {
+                        record position {
+                            x: f64,
+                            y: f64,
+                        }
+
+                        record vector {
+                            x: f64,
+                            y: f64,
+                        }
+
+                        record config {
+                            mount: vector,
+                            size: vector,
+                            label: string,
+                        }
+
+                        get-position: func() -> position;
+                        get-config: func() -> config;
+                    }
+
+                    world bot {
+                        import io;
+                    }
+                "#,
+            )
+            .unwrap();
+
+        let generated = generate_from_resolve(&resolve, package, "bot").unwrap();
+        let bridge = &generated.rust_bridge;
+        let types = &generated.lua_types;
+
+        let metatable_lookup =
+            "lua_getfield(L, LUA_REGISTRYINDEX, c\"luamagnetar.vector_metatable\".as_ptr());";
+        assert!(bridge.contains(metatable_lookup));
+        assert!(bridge.contains("lua_setmetatable(L, -2);"));
+        assert!(bridge.contains("lua_pop(L, 1);"));
+
+        let position_start = bridge.find("fn l_Bot_get_position(").unwrap();
+        let position_end = bridge.find("fn l_Bot_get_position_flat(").unwrap();
+        let position_body = &bridge[position_start..position_end];
+        assert_eq!(
+            position_body.matches("lua_setmetatable(L, -2);").count(),
+            1
+        );
+
+        let config_start = bridge.find("fn l_Bot_get_config(").unwrap();
+        let config_end = bridge.find("fn l_Bot_get_config_flat(").unwrap();
+        let config_body = &bridge[config_start..config_end];
+        assert_eq!(config_body.matches(metatable_lookup).count(), 2);
+        assert_eq!(config_body.matches("lua_setmetatable(L, -2);").count(), 2);
+
+        let config_flat_start = bridge.find("fn l_Bot_get_config_flat(").unwrap();
+        let config_flat_tail = &bridge[config_flat_start..];
+        let config_flat_end = config_flat_tail.find("\n}\n").unwrap();
+        let config_flat_body = &config_flat_tail[..config_flat_end];
+        assert!(!config_flat_body.contains("lua_setmetatable"));
+
+        assert!(types.contains("---@class Vector\n"));
+        assert!(types.contains("---@class Position : Vector\n"));
+        assert!(types.contains("---@class Config\n"));
+        assert!(types.contains("---@param metatable table|nil"));
+        assert!(types.contains("function Bot.set_vector_metatable(metatable) end"));
     }
 
     #[test]

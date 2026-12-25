@@ -51,6 +51,17 @@ Fuel and performance tips (ticks run at 100 Hz under a fuel and memory budget):
 - Keep each tick small: instructions, allocations, and host calls consume fuel, and Magnetar's default craft memory limit is 4 MiB. Advance via one tick per `tick()` return, `coroutine.yield()`, or `Bot.sleep()`.
 
 
+## Vector2 Support
+Magnetar returns vector-like records (`Vector`, `Position`, `Velocity`, and any other WIT record whose only fields are numeric `x` and `y`) as Lua tables. To use a custom Vector2 library (for example `avmath.vector2`), register its metatable once during startup before retrieving records:
+
+```lua
+Bot.set_vector_metatable(MyVector2Metatable)
+---@class Vector : MyVector2
+```
+
+`Bot.set_vector_metatable(metatable)` applies that metatable to every vector-like table created by the Bot bindings, including nested vectors and vectors inside lists; pass `nil` to clear it. Other vector-like records (`Position`, `Velocity`) inherit from `Vector` in the generated LuaLS types, so the single `---@class Vector : Vector2` annotation exposes Vector2 methods and operators on all of them. The `*_flat` accessors still return plain numbers and are unaffected.
+
+
 ## Entry Points and Ticking
 - `tick()` is called once per tick; returning submits the tick's outputs and advances one tick.
 - `run()` is an alternative coroutine loop; `coroutine.yield()` and `Bot.sleep()` both advance one tick while preserving the call stack and locals. If both `run` and `tick` are defined, `run` takes precedence.
