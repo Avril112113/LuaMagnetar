@@ -1,0 +1,133 @@
+name: Release
+
+on:
+  push:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to release (defaults to tags on the selected ref)
+        required: false
+        type: string
+
+concurrency:
+  group: release-${{ github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    uses: ./.github/workflows/build.yml
+    permissions:
+      contents: read
+    with:
+      ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || '' }}
+
+  release:
+    name: Publish GitHub release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+          fetch-depth: 0
+          fetch-tags: true
+
+      # GitHub suppresses tag push events when more than three tags are pushed
+      # at once, so branch pushes also resolve tags pointing at the pushed
+      # commits and publish any that were pushed together with the commits.
+      - name: Resolve tags
+        id: resolve
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag || '' }}
+          BEFORE: ${{ github.event.before || '' }}
+          AFTER: ${{ github.event.after || '' }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          zero_sha="0000000000000000000000000000000000000000"
+          tags=""
+          if [ -n "$INPUT_TAG" ]; then
+            git rev-parse --verify "refs/tags/$INPUT_TAG" >/dev/null
+            tags="$INPUT_TAG"
+          elif [ "$REF_TYPE" = "tag" ]; then
+            tags="$REF_NAME"
+          elif [ "$EVENT_NAME" = "push" ]; then
+            if [ -z "$AFTER" ] || [ "$AFTER" = "$zero_sha" ]; then
+              tags=""
+            elif [ -z "$BEFORE" ] || [ "$BEFORE" = "$zero_sha" ]; then
+              tags=$(git tag --points-at "$AFTER")
+            else
+              if git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
+                pushed_commits=$(git rev-list "$BEFORE..$AFTER")
+              else
+                pushed_commits=$(git rev-list -n 1 "$AFTER")
+              fi
+              while IFS= read -r tag; do
+                [ -n "$tag" ] || continue
+                tag_commit=$(git rev-parse -q --verify "$tag^{commit}" || true)
+                [ -n "$tag_commit" ] || continue
+                if grep -qxF "$tag_commit" <<<"$pushed_commits"; then
+                  tags+="${tags:+$'\n'}$tag"
+                fi
+              done < <(git for-each-ref --format='%(refname:short)' refs/tags)
+            fi
+          else
+            tags=$(git tag --points-at "$HEAD_SHA")
+          fi
+
+          if [ -n "$tags" ]; then
+            {
+              echo "has_tags=true"
+              echo "tags<<TAGS_EOF"
+              echo "$tags"
+              echo "TAGS_EOF"
+            } >> "$GITHUB_OUTPUT"
+            echo "Tags to release:"
+            echo "$tags"
+          else
+            echo "has_tags=false" >> "$GITHUB_OUTPUT"
+            echo "No tags matched this push; skipping release."
+          fi
+
+      - name: Download built executables
+        if: steps.resolve.outputs.has_tags == 'true'
+        uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Publish GitHub release
+        if: steps.resolve.outputs.has_tags == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAGS: ${{ steps.resolve.outputs.tags }}
+        run: |
+          set -euo pipefail
+          publish_tag() {
+            local tag="$1"
+            local attempt
+            for attempt in 1 2 3 4 5; do
+              if gh release view "$tag" >/dev/null 2>&1; then
+                gh release upload "$tag" dist/* --clobber && return 0
+              else
+                gh release create "$tag" dist/* \
+                  --title "$tag" \
+                  --generate-notes && return 0
+              fi
+              echo "Publishing $tag failed (attempt $attempt); retrying..." >&2
+              sleep 5
+            done
+            echo "Failed to publish release for $tag" >&2
+            return 1
+          }
+          while IFS= read -r tag; do
+            [ -n "$tag" ] || continue
+            publish_tag "$tag"
+          done <<< "$TAGS"
