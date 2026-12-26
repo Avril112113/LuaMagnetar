@@ -243,6 +243,57 @@ static mut LUA_STATE: *mut lua_State = core::ptr::null_mut();
 static STARTUP_COMPLETE: AtomicBool = AtomicBool::new(false);
 static DEBUG_ENABLED: AtomicBool = AtomicBool::new(false);
 
+// Lua 5.5's incremental GC parameters. Keep the per-step work quantum small
+// (one sweep batch / a few marked objects) so GC fuel is spread across ticks,
+// and temporarily raise stepmul if the Lua heap grows large enough that the
+// collector needs more throughput to mark the live set and keep memory bounded.
+const GC_STEP_SIZE: c_int = 1024;
+const GC_STEPMUL_MIN: c_int = 7;
+const GC_TUNE_INTERVAL_TICKS: u32 = 8;
+static mut GC_STEPMUL: c_int = GC_STEPMUL_MIN;
+static mut GC_TUNE_TICKS: u32 = 0;
+
+fn gc_stepmul_for_heap_kib(kib: c_int) -> c_int {
+	if kib < 400 {
+		GC_STEPMUL_MIN
+	} else if kib < 700 {
+		12
+	} else if kib < 1000 {
+		20
+	} else if kib < 1400 {
+		35
+	} else if kib < 2000 {
+		60
+	} else if kib < 3000 {
+		100
+	} else {
+		200
+	}
+}
+
+/// Re-evaluates the incremental GC step multiplier after allocations grow the
+/// Lua heap. Sampling is periodic because the GC only needs to catch sustained
+/// growth, and `lua_gc` is a call into the Lua runtime.
+unsafe fn tune_gc(l: *mut lua_State) {
+	unsafe {
+		GC_TUNE_TICKS = GC_TUNE_TICKS.wrapping_add(1);
+		if GC_TUNE_TICKS < GC_TUNE_INTERVAL_TICKS {
+			return;
+		}
+		GC_TUNE_TICKS = 0;
+
+		let kib = lua_gc(l, LUA_GCCOUNT, 0);
+		if kib < 0 {
+			return;
+		}
+		let target = gc_stepmul_for_heap_kib(kib);
+		if target != GC_STEPMUL {
+			GC_STEPMUL = target;
+			lua_gc(l, LUA_GCPARAM, LUA_GCPSTEPMUL, target);
+		}
+	}
+}
+
 /// Guards the host `Bot.sleep` import during startup, where it would trap.
 unsafe extern "C-unwind" fn l_Bot_sleep_guarded(L: *mut lua_State) -> c_int {
 	unsafe {
@@ -457,12 +508,16 @@ unsafe fn get_or_init_lua() -> *mut lua_State {
 			trap();
 		}
 
-		// Lua 5.5 defaults to incremental GC, which automatic allocation step
-		// triggers make cheaper than generational mode for table-heavy bots
-		// (generational write barriers added ~33% fuel on a churn benchmark).
-		// A coarser 128 KB step (default 5.6 KB) performs fewer GC steps and
-		// cuts lua_test_bot fuel ~7% with no peak-heap growth in churn tests.
-		lua_gc(l, LUA_GCPARAM, LUA_GCPSTEPSIZE, 131072);
+		// Use incremental mode (generational write barriers cost extra fuel on
+		// table-heavy bots). A large 128 KB step caused single GC steps to
+		// mark/sweep massive backlogs and created 2-3x fuel spikes inside a
+		// tick; a 1 KB step with a low multiplier turns GC work into frequent
+		// bounded steps while keeping average fuel similar. `tune_gc` raises
+		// the multiplier only when the Lua heap grows enough to need it.
+		GC_STEPMUL = GC_STEPMUL_MIN;
+		GC_TUNE_TICKS = 0;
+		lua_gc(l, LUA_GCPARAM, LUA_GCPSTEPSIZE, GC_STEP_SIZE);
+		lua_gc(l, LUA_GCPARAM, LUA_GCPSTEPMUL, GC_STEPMUL_MIN);
 		for (name, func) in [
 			(c"_G", luaopen_base as lua_CFunction),
 			(c"package", luaopen_package),
@@ -504,6 +559,8 @@ unsafe fn get_or_init_lua() -> *mut lua_State {
 		lua_remove(l, errfunc);
 
 		resolve_entry_point(l);
+		GC_TUNE_TICKS = GC_TUNE_INTERVAL_TICKS - 1;
+		tune_gc(l);
 
 		STARTUP_COMPLETE.store(true, Ordering::Release);
 
@@ -584,6 +641,7 @@ unsafe fn run_tick(l: *mut lua_State) {
 			report_lua_error(l, co);
 			trap();
 		}
+		tune_gc(l);
 	}
 }
 
@@ -598,6 +656,7 @@ unsafe fn tick_callback(l: *mut lua_State) {
 			trap();
 		}
 		lua_remove(l, errfunc);
+		tune_gc(l);
 	}
 }
 
