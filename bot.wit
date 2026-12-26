@@ -246,17 +246,18 @@ interface io {
     /// Returns the signal quality, or invalid for an out-of-range index.
     radar-contact-quality: func(index: s32) -> signal-quality;
 
-    /// Returns true in local play and false in the Arena and during validation.
+    /// Returns true by default in local play. Returns false with --no-debug,
+    /// in the Arena and during validation.
     /// The drawing limit and viewer visibility settings do not affect the result.
     debug-enabled: func() -> bool;
 
-    /// True when local play collects diagnostics for the viewer or a file.
-    /// Use this to skip expensive calculations when diagnostics are off.
+    /// True when local play collects bot plots for the viewer or a file.
+    /// With --no-debug this returns false even when fuel and memory are measured.
     diagnostics-enabled: func() -> bool;
 
     /// Plot a number for this craft and bot tick in local diagnostics.
     /// The last finite value for each name wins. Skipped ticks leave gaps.
-    /// Calls outside a tick or without local diagnostics are ignored.
+    /// Calls outside a tick or when diagnostics-enabled() is false are ignored.
     debug-plot: func(name: string, value: f64);
 
     /// Draws a circle at a world-space position in the local viewer and replay.
